@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import requests
+import torch
 
 from shard_loader import (
     FORBIDDEN_TRAINING_TOKEN_IDS,
@@ -23,6 +24,7 @@ from shard_loader import (
     InterleavedShardLoader,
     ShardPlaylist,
     _shard_id_from_key,
+    fetch_manifest,
     get_seq_perm,
 )
 
@@ -298,10 +300,9 @@ def test_active_shard_exhaustion_matches_rank_stride():
 
 @pytest.fixture(scope="module")
 def real_manifest():
-    """Fetch the live manifest from S3 once per test module."""
-    r = requests.get(MANIFEST_URL, timeout=60)
-    r.raise_for_status()
-    return r.json()
+    """Fetch the live manifest from S3 once per test module.
+    Uses fetch_manifest() which retries on transient Hippius timeouts."""
+    return fetch_manifest(MANIFEST_URL, max_attempts=5)
 
 
 @pytest.fixture(scope="module")
@@ -393,7 +394,7 @@ def test_integration_no_forbidden_tokens_in_real_batches(
         for i in range(100):
             batch = loader.next_batch(8)
             assert batch.shape == (8, 2048)
-            assert batch.dtype == np.int64 or batch.dtype.name == "int64"
+            assert batch.dtype == torch.int64
             uniq = set(np.unique(batch.numpy()).tolist())
             bad = forbidden & uniq
             assert not bad, f"batch {i} contains forbidden token IDs: {sorted(bad)}"

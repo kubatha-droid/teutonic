@@ -1,36 +1,54 @@
 """
-Production training entry point for Teutonic Subnet 3.
+Production training entry point for Teutonic Subnet 3 (Teutonic-III).
 
 Pipeline:
   Playlist (seed=42, target=150B tokens, excluded eval shards)
   -> InterleavedShardLoader (4 concurrent shards, rank-aware stride)
-  -> Liger-patched Gemma-3-1B (FA2 + bf16)
-  -> DDP -> torch.compile
-  -> AdamW(betas=0.9/0.95, wd=0.1) with cosine(peak=1e-4, min=1e-5, warmup=1500)
+  -> Gemma4ForCausalLM ~3.3B (seed: unconst/Teutonic-III, sdpa + bf16)
+  -> DDP
+  -> AdamW(betas=0.9/0.95, wd=0.1) with cosine(peak=6e-5, min=6e-6, warmup=1500)
   -> submission checkpoint every 3B tokens (full checkpoint same cadence,
      rolling-3 retention for full / permanent retention for submissions)
+  -> local probe_check gate on every submission
 
 Launch:
-  # Production fresh run (8x B200)
+  # 2x B200 preflight smoke (Phase 1, ~250M tokens)
+  torchrun --nproc_per_node=2 train_v1.py --phase fresh \\
+      --out-dir ~/teutonic/smoke_2xb200 \\
+      --total-steps 3800 --warmup-steps 150 --stop-at-step 1900 \\
+      --micro-batch 8 --grad-accum 4 \\
+      --peak-lr 6e-5 --min-lr 6e-6 \\
+      --checkpoint-every 1000 --submission-every 1000
+
+  # Resume after preemption
+  torchrun --nproc_per_node=2 train_v1.py --phase resume \\
+      --out-dir ~/teutonic/smoke_2xb200
+
+  # Production fresh run (8x B200) — adapt --nproc_per_node and horizon
   torchrun --nproc_per_node=8 train_v1.py \\
       --phase fresh --out-dir ~/teutonic/main_run_v1
 
-  # Resume after interrupt
-  torchrun --nproc_per_node=8 train_v1.py \\
-      --phase resume --out-dir ~/teutonic/main_run_v1
-
-  # CPU sanity (no torchrun)
+  # CPU sanity (single-process, no torchrun)
   python train_v1.py --phase fresh --device cpu \\
-      --out-dir /tmp/sanity --train-steps 10 --micro-batch 2 --accum 1 \\
-      --warmup-steps 2 --ckpt-every 5 --no-liger --no-compile --attn-impl sdpa
+      --out-dir /tmp/sanity --total-steps 10 --micro-batch 2 --grad-accum 1 \\
+      --warmup-steps 2 --ckpt-every 5 --attn-impl sdpa
 
-Design invariants preserved from smoke_ddp.py:
+Defaults (Teutonic-III era):
+- king_dir:     unconst/Teutonic-III
+- attn_impl:    sdpa (eval-server's known-good path for Gemma4)
+- Liger:        OFF (Gemma4 kernels unverified)
+- torch.compile: OFF (enable via --use-compile after the smoke)
+
+Design invariants:
 - Wrap order is Liger -> DDP -> torch.compile (checkpoint.unwrap_model
   asserts this)
 - RNG is gathered across ranks at every full checkpoint and restored
   per-rank on resume
 - Loss is all-reduced for logging consistency
 - Atomic checkpoint writes via .tmp + rename; latest.json written LAST
+- Every submission is probed locally; verdict recorded in submission_metadata.json
+- Architecture (vocab/hidden/layers/heads/model_type/architectures) is
+  asserted against Teutonic-III canonical values before training starts
 """
 
 # Must be set before any torch import for compile to pick it up.
@@ -75,8 +93,11 @@ DEFAULTS = {
     # training horizon
     "train_steps": 150_000,
     "warmup_steps": 1_500,
-    "peak_lr": 1e-4,
-    "min_lr": 1e-5,
+    # Teutonic-III proposed main-run LR (revised down from Teutonic-I's 1e-4).
+    # Any LR-related bug should therefore surface in the 2xB200 smoke that
+    # uses the same peak value.
+    "peak_lr": 6e-5,
+    "min_lr": 6e-6,
     "micro_batch": 32,
     "accum": 2,
     "seq_len": 2048,
@@ -91,8 +112,9 @@ DEFAULTS = {
     "seed": 42,
     "n_spare_shards": 9,
     "target_tokens": 150_000_000_000,
-    # model
-    "king_dir": "~/teutonic/repo_cache/unconst__Teutonic-I",
+    # model — Teutonic-III seed king (HF repo id or local path both accepted
+    # by AutoModelForCausalLM.from_pretrained).
+    "king_dir": "unconst/Teutonic-III",
     # paths
     "shard_cache_dir": "~/teutonic/shard_cache",
     "eval_shards_config": "~/teutonic/eval_shards.json",
@@ -111,6 +133,47 @@ def setup_logging() -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         datefmt="%H:%M:%S",
     )
+
+
+# Teutonic-III architecture invariants — these values must match the
+# validator's config check. Mismatch means you've loaded the wrong model
+# or the upstream config drifted; halt training.
+TEUTONIC_III_CONFIG = {
+    "vocab_size": 262144,
+    "hidden_size": 2304,
+    "num_hidden_layers": 18,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 4,
+    "head_dim": 256,
+    "intermediate_size": 9216,
+    "model_type": "gemma4_text",
+}
+TEUTONIC_III_ARCHITECTURES = ["Gemma4ForCausalLM"]
+
+
+def assert_teutonic_iii_config(cfg, rank: int) -> None:
+    """Halt if the loaded config isn't Teutonic-III. The validator rejects
+    submissions whose `vocab_size/hidden_size/num_hidden_layers/
+    num_attention_heads/num_key_value_heads/head_dim/intermediate_size/
+    model_type` don't match the king's, and requires
+    `architectures == ['Gemma4ForCausalLM']`."""
+    mismatches = []
+    for key, expected in TEUTONIC_III_CONFIG.items():
+        actual = getattr(cfg, key, None)
+        if actual != expected:
+            mismatches.append(f"{key}: expected {expected}, got {actual}")
+    actual_arch = getattr(cfg, "architectures", None)
+    if actual_arch != TEUTONIC_III_ARCHITECTURES:
+        mismatches.append(
+            f"architectures: expected {TEUTONIC_III_ARCHITECTURES}, got {actual_arch}"
+        )
+    if mismatches:
+        raise RuntimeError(
+            "Teutonic-III config mismatch:\n  " + "\n  ".join(mismatches)
+            + "\nAborting — training on a non-conforming architecture would "
+            "produce submissions the validator silently rejects."
+        )
+    log(rank, "architecture: Teutonic-III config asserted OK")
 
 
 def setup_distributed(device_kind: str):
@@ -142,18 +205,21 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
     is_cuda = device.type == "cuda"
 
     if args.use_liger and is_cuda:
+        # Liger support for Gemma4 is uncertain at the time of writing.
+        # Default is OFF; enabling is explicit opt-in via --use-liger.
         from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
         apply_liger_kernel_to_gemma3_text(
             rope=True, rms_norm=True, geglu=True,
             cross_entropy=False,
             fused_linear_cross_entropy=True,
         )
-        log(rank, "Applied Liger patches")
+        log(rank, "Applied Liger patches (NOTE: Gemma4 support unverified)")
     elif args.use_liger and not is_cuda:
         log(rank, "Liger skipped (CPU mode)")
 
     cfg = AutoConfig.from_pretrained(os.path.expanduser(args.king_dir))
     cfg.use_cache = False
+    assert_teutonic_iii_config(cfg, rank)
 
     dtype = torch.bfloat16 if is_cuda else torch.float32
     attn_impl = args.attn_impl
@@ -332,6 +398,11 @@ def train(args):
         traj_path.unlink()
 
     # ---- Training loop -----------------------------------------------
+    global_batch = args.micro_batch * args.accum * world_size
+    log(rank, f"train_v1: phase={args.phase}, world_size={world_size}, "
+               f"micro_batch={args.micro_batch}, grad_accum={args.accum}, "
+               f"global_batch={global_batch}, peak_lr={args.peak_lr}, "
+               f"total_steps={args.train_steps}, out_dir={args.out_dir}")
     log(rank, f"starting training from step {start_step} to {args.train_steps}")
     log(rank, f"{'step':<8}{'lr':<12}{'loss':<12}{'grad':<10}{'tok/s':<12}")
 
@@ -420,6 +491,8 @@ def train(args):
             save_submission_checkpoint(
                 out_dir, step, model, rank,
                 tokens_trained=tokens_trained,
+                probe_config_from=args.king_dir,
+                probe_device=f"cuda:{local_rank}" if device.type == "cuda" else "cpu",
             )
 
         if args.stop_at_step and step >= args.stop_at_step:
@@ -434,6 +507,8 @@ def train(args):
         save_submission_checkpoint(
             out_dir, step, model, rank,
             tokens_trained=step * global_tokens_per_step,
+            probe_config_from=args.king_dir,
+            probe_device=f"cuda:{local_rank}" if device.type == "cuda" else "cpu",
         )
 
     if dist.is_available() and dist.is_initialized():
@@ -462,27 +537,30 @@ def main():
     p.add_argument("--playlist-path", default=None,
                    help="Override playlist location. Default: {out_dir}/shard_order.json")
 
-    # Horizon
-    p.add_argument("--train-steps", type=int, default=DEFAULTS["train_steps"])
+    # Horizon — accept both --train-steps (original) and --total-steps
+    # (preflight doc) as aliases.
+    p.add_argument("--train-steps", "--total-steps", type=int,
+                   default=DEFAULTS["train_steps"])
     p.add_argument("--stop-at-step", type=int, default=0,
                    help="Early stop (for smoke-test phase 1). 0 = disabled")
     p.add_argument("--warmup-steps", type=int, default=DEFAULTS["warmup_steps"])
 
-    # Optim
+    # Optim — accept both --accum (original) and --grad-accum (preflight doc)
     p.add_argument("--peak-lr", type=float, default=DEFAULTS["peak_lr"])
     p.add_argument("--min-lr", type=float, default=DEFAULTS["min_lr"])
     p.add_argument("--micro-batch", type=int, default=DEFAULTS["micro_batch"])
-    p.add_argument("--accum", type=int, default=DEFAULTS["accum"])
+    p.add_argument("--accum", "--grad-accum", type=int, default=DEFAULTS["accum"])
     p.add_argument("--seq-len", type=int, default=DEFAULTS["seq_len"])
 
-    # Checkpointing
-    p.add_argument("--full-ckpt-every-steps", type=int,
+    # Checkpointing — preflight doc's --checkpoint-every / --submission-every
+    # aliases alongside original names.
+    p.add_argument("--full-ckpt-every-steps", "--checkpoint-every", type=int,
                    default=DEFAULTS["full_ckpt_every_steps"])
-    p.add_argument("--submission-ckpt-every-steps", type=int,
-                   default=DEFAULTS["submission_ckpt_every_steps"])
+    p.add_argument("--submission-ckpt-every-steps", "--submission-every",
+                   type=int, default=DEFAULTS["submission_ckpt_every_steps"])
     p.add_argument("--keep-last-n-full", type=int,
                    default=DEFAULTS["keep_last_n_full"])
-    # Back-compat alias matching smoke_ddp.py ergonomics.
+    # Original smoke_ddp alias — sets both full and submission cadence at once.
     p.add_argument("--ckpt-every", type=int, default=None,
                    help="Alias: sets full_ckpt_every_steps AND submission")
 
@@ -495,11 +573,16 @@ def main():
     p.add_argument("--n-spare-shards", type=int, default=DEFAULTS["n_spare_shards"])
     p.add_argument("--target-tokens", type=int, default=DEFAULTS["target_tokens"])
 
-    # Stack toggles
+    # Stack toggles — Teutonic-III defaults Liger OFF + compile OFF + sdpa.
+    # Liger support for Gemma4 is unverified; FA2 may not compile cleanly
+    # against Gemma4 in every flash-attn build; sdpa is the eval-server's
+    # known-good path.
+    p.add_argument("--use-liger", dest="use_liger", action="store_true")
     p.add_argument("--no-liger", dest="use_liger", action="store_false")
+    p.add_argument("--use-compile", dest="use_compile", action="store_true")
     p.add_argument("--no-compile", dest="use_compile", action="store_false")
-    p.set_defaults(use_liger=True, use_compile=True)
-    p.add_argument("--attn-impl", default="flash_attention_2",
+    p.set_defaults(use_liger=False, use_compile=False)
+    p.add_argument("--attn-impl", default="sdpa",
                    choices=["flash_attention_2", "sdpa", "eager"])
 
     # Logging

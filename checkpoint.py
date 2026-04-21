@@ -29,6 +29,8 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +39,9 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
+
+_PROBE_SCRIPT = Path(__file__).resolve().parent / "probe_check.py"
+_PROBE_TIMEOUT_S = 300  # validator probe is <30s on B200; 5 min is generous
 
 log = logging.getLogger(__name__)
 
@@ -284,6 +289,58 @@ def cleanup_old_full_checkpoints(
 # Submission checkpoint — bf16 weights only, retained permanently
 # --------------------------------------------------------------------------
 
+def _run_local_probe(
+    safetensors_path: Path, config_from: str, device: str,
+) -> dict:
+    """Invoke probe_check.py --local on the fresh submission and return the
+    parsed JSON verdict. Never raises — any failure is captured as ok=False
+    in the returned dict."""
+    if not _PROBE_SCRIPT.exists():
+        return {"ok": False, "reason": f"probe_check.py missing at {_PROBE_SCRIPT}"}
+    cmd = [
+        sys.executable, str(_PROBE_SCRIPT),
+        "--local", str(safetensors_path),
+        "--config-from", config_from,
+        "--device", device,
+    ]
+    try:
+        completed = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": f"probe timed out >{_PROBE_TIMEOUT_S}s"}
+    except Exception as e:
+        return {"ok": False,
+                "reason": f"probe invocation failed: {type(e).__name__}: {e}"}
+
+    if completed.returncode not in (0, 1):
+        return {
+            "ok": False,
+            "reason": f"probe subprocess exit {completed.returncode}",
+            "stderr_tail": completed.stderr[-500:] if completed.stderr else "",
+        }
+    for line in completed.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as e:
+                return {"ok": False, "reason": f"probe JSON parse failed: {e}"}
+            # Keep only the fields the spec mandates plus a few diagnostics.
+            return {
+                "ok": bool(parsed.get("ok")),
+                "reason": parsed.get("reason"),
+                "loss_before": parsed.get("loss_before"),
+                "loss_after": parsed.get("loss_after"),
+                "delta": parsed.get("delta"),
+                "attn_impl": parsed.get("attn_impl"),
+                "probe_time_s": parsed.get("probe_time_s"),
+            }
+    return {"ok": False, "reason": "probe returned no JSON output",
+            "stderr_tail": completed.stderr[-500:] if completed.stderr else ""}
+
+
 def save_submission_checkpoint(
     out_dir: str | Path,
     step: int,
@@ -291,8 +348,15 @@ def save_submission_checkpoint(
     rank: int,
     tokens_trained: Optional[int] = None,
     extra_metadata: Optional[dict] = None,
+    probe_config_from: Optional[str] = None,
+    probe_device: str = "cuda:0",
 ) -> Optional[Path]:
     """Rank 0 writes bf16 weights-only safetensors plus appended metadata.
+
+    If probe_config_from is provided, rank 0 also runs probe_check.py --local
+    against the new submission and records the verdict in the metadata file
+    under `local_probe_result`. Other ranks block at a barrier until rank 0
+    finishes both the write and (if requested) the probe.
 
     Output:
       {out_dir}/submissions/step_NNNNNNN.safetensors
@@ -331,6 +395,18 @@ def save_submission_checkpoint(
     if extra_metadata:
         entry.update(extra_metadata)
 
+    # Run local probe gate BEFORE appending metadata so the probe result is
+    # part of the same committed entry.
+    if probe_config_from:
+        _log(rank, f"running local probe on step {step} submission...")
+        probe_result = _run_local_probe(final, probe_config_from, probe_device)
+        entry["local_probe_result"] = probe_result
+        if not probe_result.get("ok"):
+            log.warning(
+                "submission step=%d failed local probe: %s",
+                step, probe_result.get("reason"),
+            )
+
     meta_path = sub_dir / "submission_metadata.json"
     meta_list: list = []
     if meta_path.exists():
@@ -342,7 +418,9 @@ def save_submission_checkpoint(
     meta_list.append(entry)
     _atomic_write_text(meta_path, json.dumps(meta_list, indent=2))
 
-    _log(rank, f"submission ckpt step={step} written ({entry['size_bytes']/1e9:.2f} GB)")
+    _log(rank, f"submission ckpt step={step} written "
+               f"({entry['size_bytes']/1e9:.2f} GB, "
+               f"probe={'ok' if entry.get('local_probe_result', {}).get('ok') else 'skipped/failed'})")
 
     if _is_distributed():
         dist.barrier()

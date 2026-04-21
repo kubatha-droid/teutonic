@@ -1,0 +1,5 @@
+{
+  "eval_shard_ids": [472, 919, 933],
+  "diagnostic_shard_ids": [728, 739, 1167],
+  "notes": "Reserved shards that must never appear in training playlists. eval_shard_ids are for validator-style evaluation. diagnostic_shard_ids are for diagnose_repos.py model verification. This list is the canonical source — do not derive from filesystem."
+}

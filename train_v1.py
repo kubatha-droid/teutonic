@@ -221,6 +221,13 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
     cfg.use_cache = False
     assert_teutonic_iii_config(cfg, rank)
 
+    # Shadow: the per-layer mixed-FA2 patch is applied below after load.
+    # We also check at this point that a mutually-exclusive combo isn't
+    # requested — mixed mode is only meaningful starting from SDPA.
+    if args.mixed_attn and args.attn_impl != "sdpa":
+        log(rank, f"WARN: --mixed-attn requested with --attn-impl={args.attn_impl}; "
+                  "the base impl will be overridden per-layer anyway")
+
     dtype = torch.bfloat16 if is_cuda else torch.float32
     attn_impl = args.attn_impl
     if not is_cuda and attn_impl == "flash_attention_2":
@@ -234,6 +241,20 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
         attn_implementation=attn_impl,
     ).to(device)
     model.train()
+
+    # Apply mixed FA2/SDPA patch BEFORE DDP wrap + compile so the patched
+    # config survives wrap. Each layer's self_attn gets its own shallow-
+    # copied config with _attn_implementation set to FA2 (sliding layers)
+    # or SDPA (full-attention layers, where head_dim=512 exceeds FA2's 256
+    # cap).
+    if args.mixed_attn:
+        from attn_patch import apply_mixed_fa2_sdpa_patch
+        counts = apply_mixed_fa2_sdpa_patch(
+            model,
+            sliding_impl="flash_attention_2",
+            full_impl="sdpa",
+            logger=lambda m: log(rank, m),
+        )
 
     if is_cuda:
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -589,6 +610,9 @@ def main():
     p.set_defaults(use_liger=False, use_compile=False)
     p.add_argument("--attn-impl", default="sdpa",
                    choices=["flash_attention_2", "sdpa", "eager"])
+    p.add_argument("--mixed-attn", action="store_true",
+                   help="Post-load patch: sliding-attn layers -> FA2, "
+                        "full-attn layers -> SDPA. Gemma-4 specific.")
 
     # Logging
     p.add_argument("--log-every", type=int, default=DEFAULTS["log_every"])

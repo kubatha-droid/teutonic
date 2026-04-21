@@ -499,8 +499,13 @@ def train(args):
             log(rank, f"stop-at-step={args.stop_at_step} reached; exiting")
             break
 
-    # Final checkpoint on natural end.
-    if step >= args.train_steps and step % args.full_ckpt_every_steps != 0:
+    # Final checkpoint on any exit path (natural end OR --stop-at-step) when
+    # the last step wasn't already a ckpt boundary. This is needed so that
+    # `--stop-at-step 1900` with `--checkpoint-every 1000` still produces the
+    # step-1900 checkpoint (otherwise only step-1000 exists and resume loses
+    # 900 steps of progress).
+    if step > start_step and step % args.full_ckpt_every_steps != 0:
+        log(rank, f"saving final checkpoint at exit step {step}")
         save_checkpoint(out_dir, step, model, optimizer,
                         scheduler_state=step, loader=loader,
                         rank=rank, world_size=world_size)

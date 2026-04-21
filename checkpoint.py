@@ -29,8 +29,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -39,9 +37,6 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
-
-_PROBE_SCRIPT = Path(__file__).resolve().parent / "probe_check.py"
-_PROBE_TIMEOUT_S = 300  # validator probe is <30s on B200; 5 min is generous
 
 log = logging.getLogger(__name__)
 
@@ -289,56 +284,36 @@ def cleanup_old_full_checkpoints(
 # Submission checkpoint — bf16 weights only, retained permanently
 # --------------------------------------------------------------------------
 
-def _run_local_probe(
-    safetensors_path: Path, config_from: str, device: str,
-) -> dict:
-    """Invoke probe_check.py --local on the fresh submission and return the
-    parsed JSON verdict. Never raises — any failure is captured as ok=False
-    in the returned dict."""
-    if not _PROBE_SCRIPT.exists():
-        return {"ok": False, "reason": f"probe_check.py missing at {_PROBE_SCRIPT}"}
-    cmd = [
-        sys.executable, str(_PROBE_SCRIPT),
-        "--local", str(safetensors_path),
-        "--config-from", config_from,
-        "--device", device,
-    ]
+def _run_local_probe_inprocess(model: torch.nn.Module) -> dict:
+    """Run trainability_probe directly on the (unwrapped) training model.
+
+    Originally this was a subprocess call to probe_check.py --local, but that
+    OOM'd because the training process holds the full VRAM (158 GB/B200 at
+    batch=8, more at batch=16). A subprocess can't load a second copy of the
+    model while the trainer holds the GPU. Running in-process probes the
+    exact same weights that were just serialized to disk, costs ~20 MiB of
+    scratch memory (probe is 4x256 tokens), and correctly snapshot/restores
+    params on exit of trainability_probe's finally block.
+
+    Called only from rank 0 (see save_submission_checkpoint guard)."""
     try:
-        completed = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=_PROBE_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "reason": f"probe timed out >{_PROBE_TIMEOUT_S}s"}
+        from probe_check import trainability_probe  # local import — avoid cycle
     except Exception as e:
         return {"ok": False,
-                "reason": f"probe invocation failed: {type(e).__name__}: {e}"}
-
-    if completed.returncode not in (0, 1):
+                "reason": f"probe_check import failed: {type(e).__name__}: {e}"}
+    try:
+        raw = unwrap_model(model)
+        result = trainability_probe(raw)
         return {
-            "ok": False,
-            "reason": f"probe subprocess exit {completed.returncode}",
-            "stderr_tail": completed.stderr[-500:] if completed.stderr else "",
+            "ok": bool(result["ok"]),
+            "reason": result["reason"],
+            "loss_before": float(result["loss_before"]),
+            "loss_after": float(result["loss_after"]),
+            "delta": float(result["delta"]),
         }
-    for line in completed.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError as e:
-                return {"ok": False, "reason": f"probe JSON parse failed: {e}"}
-            # Keep only the fields the spec mandates plus a few diagnostics.
-            return {
-                "ok": bool(parsed.get("ok")),
-                "reason": parsed.get("reason"),
-                "loss_before": parsed.get("loss_before"),
-                "loss_after": parsed.get("loss_after"),
-                "delta": parsed.get("delta"),
-                "attn_impl": parsed.get("attn_impl"),
-                "probe_time_s": parsed.get("probe_time_s"),
-            }
-    return {"ok": False, "reason": "probe returned no JSON output",
-            "stderr_tail": completed.stderr[-500:] if completed.stderr else ""}
+    except Exception as e:
+        return {"ok": False,
+                "reason": f"in-process probe raised: {type(e).__name__}: {e}"}
 
 
 def save_submission_checkpoint(
@@ -395,11 +370,13 @@ def save_submission_checkpoint(
     if extra_metadata:
         entry.update(extra_metadata)
 
-    # Run local probe gate BEFORE appending metadata so the probe result is
-    # part of the same committed entry.
+    # Run in-process probe gate BEFORE appending metadata so the probe
+    # result is part of the same committed entry. `probe_config_from` is
+    # kept as a truthy gate — its value is unused for in-process probes
+    # (we use the resident model's own config).
     if probe_config_from:
-        _log(rank, f"running local probe on step {step} submission...")
-        probe_result = _run_local_probe(final, probe_config_from, probe_device)
+        _log(rank, f"running in-process probe on step {step} submission...")
+        probe_result = _run_local_probe_inprocess(model)
         entry["local_probe_result"] = probe_result
         if not probe_result.get("ok"):
             log.warning(

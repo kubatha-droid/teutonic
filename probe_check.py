@@ -172,12 +172,34 @@ def trainability_probe(model: torch.nn.Module) -> dict:
 # Model loading
 # --------------------------------------------------------------------------
 
+def _canary_forward(model: torch.nn.Module, device: str) -> None:
+    """One small forward pass to surface attn-impl-vs-arch incompatibilities
+    (e.g. FA2 head_dim cap) that don't fire at from_pretrained() time."""
+    vocab_size = int(getattr(model.config, "vocab_size", 0)) or 32000
+    with torch.no_grad():
+        inp = torch.randint(0, vocab_size, (1, 8), device=device)
+        _ = model(inp)
+
+
+def _discard_model(model) -> None:
+    """Best-effort GPU memory reclaim when a load attempt needs to be retried."""
+    try:
+        del model
+    except Exception:
+        pass
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def load_model_from_repo(repo: str, device: str, revision: Optional[str] = None
                          ) -> tuple[torch.nn.Module, str]:
-    """Load via AutoModelForCausalLM.from_pretrained. Tries FA2 -> SDPA -> eager
-    (matches the validator's load_model fallthrough). Returns (model, attn_impl)."""
+    """Load via AutoModelForCausalLM.from_pretrained. Tries FA2 -> SDPA -> eager,
+    with a canary forward pass to catch attn kernels that fail on first use
+    (e.g. FA2's 256 head_dim cap tripping on Gemma-4). Returns (model, attn_impl)."""
     token = os.environ.get("HF_TOKEN") or None
+    last_exc: Optional[BaseException] = None
     for attn_impl in ("flash_attention_2", "sdpa", "eager"):
+        model = None
         try:
             model = AutoModelForCausalLM.from_pretrained(
                 repo,
@@ -188,11 +210,16 @@ def load_model_from_repo(repo: str, device: str, revision: Optional[str] = None
                 revision=revision or None,
                 use_safetensors=True,
             )
-            log.info("loaded %s via attn_implementation=%s", repo, attn_impl)
+            _canary_forward(model, device)
+            log.info("loaded %s via attn_implementation=%s (canary ok)", repo, attn_impl)
             return model, attn_impl
         except Exception as e:
+            last_exc = e
             log.warning("attn %s failed (%s), trying next", attn_impl, e)
-    raise RuntimeError(f"could not load {repo} with any attention implementation")
+            _discard_model(model)
+    raise RuntimeError(
+        f"could not load {repo} with any attention implementation"
+    ) from last_exc
 
 
 def load_model_from_local(safetensors_path: str, config_from: str, device: str,
@@ -207,6 +234,7 @@ def load_model_from_local(safetensors_path: str, config_from: str, device: str,
 
     last_exc: Optional[BaseException] = None
     for attn_impl in ("flash_attention_2", "sdpa", "eager"):
+        model = None
         try:
             cfg_copy = cfg.__class__.from_dict(cfg.to_dict())  # don't mutate cfg
             cfg_copy.attn_implementation = attn_impl
@@ -222,13 +250,15 @@ def load_model_from_local(safetensors_path: str, config_from: str, device: str,
                 log.warning("load_state_dict: %d unexpected keys (sample: %s)",
                             len(unexpected), unexpected[:3])
             model.to(device)
-            log.info("loaded local %s via attn_implementation=%s",
+            _canary_forward(model, device)
+            log.info("loaded local %s via attn_implementation=%s (canary ok)",
                      safetensors_path, attn_impl)
             return model, attn_impl, {"missing_keys": missing,
                                       "unexpected_keys": unexpected}
         except Exception as e:
             last_exc = e
             log.warning("attn %s failed on local load (%s), trying next", attn_impl, e)
+            _discard_model(model)
     raise RuntimeError(
         f"could not load local {safetensors_path} with any attention implementation"
     ) from last_exc

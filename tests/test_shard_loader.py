@@ -158,6 +158,33 @@ def test_playlist_hits_target_tightly():
     assert cum_minus_one < 5_000_000_000
 
 
+def test_playlist_independent_of_manifest_order():
+    """Playlist must depend only on (seed, eligible IDs), NOT on the order
+    in which the manifest enumerates shards. Upstream ingest order is not
+    stable across re-ingests, so relying on it would break reproducibility."""
+    import random
+
+    m_sorted = _synthetic_manifest(100)
+    # Shuffle manifest order with a seed unrelated to the playlist seed.
+    shuffled_shards = list(m_sorted["shards"])
+    random.Random(999).shuffle(shuffled_shards)
+    m_shuffled = {"shards": shuffled_shards}
+    # Confirm actually shuffled (not accidentally same order).
+    first_sorted = [s["key"] for s in m_sorted["shards"][:10]]
+    first_shuffled = [s["key"] for s in m_shuffled["shards"][:10]]
+    assert first_sorted != first_shuffled
+
+    exclude = {5, 10, 20}
+    p1 = ShardPlaylist.generate(
+        m_sorted, exclude, target_tokens=5_000_000_000, n_spare_shards=3, seed=42,
+    )
+    p2 = ShardPlaylist.generate(
+        m_shuffled, exclude, target_tokens=5_000_000_000, n_spare_shards=3, seed=42,
+    )
+    assert p1.shard_order == p2.shard_order
+    assert p1.n_training_shards == p2.n_training_shards
+
+
 def test_playlist_different_seeds_differ():
     m = _synthetic_manifest(100)
     p1 = ShardPlaylist.generate(

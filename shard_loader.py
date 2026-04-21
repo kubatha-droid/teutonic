@@ -401,6 +401,18 @@ class InterleavedShardLoader:
     def _shard_path(self, shard_id: int) -> Path:
         return self.cache_dir / f"shard_{shard_id:06d}.npy"
 
+    def _tmp_download_path(self, shard_id: int) -> Path:
+        """Per-rank scratch path for in-flight downloads.
+
+        Two DDP ranks on the same box share cache_dir and may race on the
+        same shard. The previous single shared tmp path caused inode aliasing:
+        rank A would rename its tmp -> final while rank B still held a file
+        descriptor against the renamed inode, so rank B's remaining writes
+        landed inside `final` and corrupted it (caught later by sha256
+        verification, but wasted the download). Including the rank in the
+        suffix makes each rank's tmp a disjoint file."""
+        return self.cache_dir / f"shard_{shard_id:06d}.npy.downloading.r{self.rank}"
+
     def _download_shard(self, shard_id: int, max_attempts: int = 5) -> None:
         """Stream, checksum-verify, atomic rename. Idempotent if cached.
 
@@ -417,7 +429,7 @@ class InterleavedShardLoader:
                 raise RuntimeError(f"shard {shard_id} not present in manifest")
             expected_sha = self.manifest_by_id[shard_id]["sha256"]
             url = SHARD_URL_TEMPLATE.format(shard_id)
-            tmp = self.cache_dir / f"shard_{shard_id:06d}.npy.downloading"
+            tmp = self._tmp_download_path(shard_id)
 
             last_exc: Optional[BaseException] = None
             for attempt in range(1, max_attempts + 1):

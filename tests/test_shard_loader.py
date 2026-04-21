@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -292,6 +293,83 @@ def test_per_rank_offsetting_no_overlap_between_ranks():
     for r in range(world_size):
         union |= draws_by_rank[r]
     assert union == set(range(1000))
+
+
+def test_download_tmp_path_is_per_rank(tmp_path):
+    """Regression test for the shard-download race: two DDP ranks share
+    cache_dir, must use disjoint .downloading.* tmp paths so that rank A's
+    os.replace(tmp, final) cannot alias the inode rank B still has open.
+
+    We build two InterleavedShardLoader instances (rank 0 and rank 1) with
+    the same cache_dir, bypass prefetch, and verify:
+      1. _tmp_download_path differs across ranks for the same shard_id
+      2. Neither tmp path collides with the final path
+      3. Writing to each tmp + renaming ONE does not affect the other's file
+    """
+    # Synthetic playlist with a single fake shard so __init__ does not hit
+    # the network. We then never call _download_shard — just construct the
+    # loaders and exercise path helpers.
+    manifest = {
+        "shards": [
+            {"key": f"dataset/v2/shards/shard_{i:06d}.npy",
+             "n_tokens": 10_000_000,
+             "size_bytes": 10_000_000 * 4,
+             "sha256": hashlib.sha256(f"tmp-race-{i}".encode()).hexdigest()}
+            for i in range(5)
+        ],
+    }
+
+    playlist = ShardPlaylist(
+        shard_order=[0, 1, 2, 3, 4],
+        n_training_shards=3,
+        n_spare_shards=2,
+        shard_token_counts={i: 10_000_000 for i in range(5)},
+        seed=42, target_tokens=20_000_000,
+        actual_tokens=20_000_000,
+        excluded_ids=[],
+        generated_at="race-test",
+    )
+    cache = tmp_path / "cache"
+
+    def _make_loader(rank):
+        # We can't construct a real loader without mmap'ing real shards,
+        # so monkey-patch _load_next_shard_into_pool to no-op.
+        loader = InterleavedShardLoader.__new__(InterleavedShardLoader)
+        loader.playlist = playlist
+        loader.cache_dir = cache
+        cache.mkdir(parents=True, exist_ok=True)
+        loader.rank = rank
+        loader.world_size = 2
+        return loader
+
+    l0 = _make_loader(0)
+    l1 = _make_loader(1)
+
+    shard_id = 47
+    tmp0 = l0._tmp_download_path(shard_id)
+    tmp1 = l1._tmp_download_path(shard_id)
+    final = l0._shard_path(shard_id)
+
+    assert tmp0 != tmp1, "two ranks must use distinct tmp paths"
+    assert tmp0 != final and tmp1 != final
+    assert "r0" in tmp0.name and "r1" in tmp1.name
+    assert tmp0.parent == tmp1.parent == cache
+
+    # Simulate the race: both ranks "write" their tmp, rank 0 finishes
+    # first and renames to final. Rank 1's tmp MUST still be a separate
+    # file afterwards (no inode aliasing).
+    tmp0.write_bytes(b"rank0-bytes")
+    tmp1.write_bytes(b"rank1-bytes")
+    os.replace(tmp0, final)  # rank 0's rename wins
+    # Rank 1's tmp is a different inode — it still exists with its content.
+    assert tmp1.exists()
+    assert tmp1.read_bytes() == b"rank1-bytes"
+    assert final.read_bytes() == b"rank0-bytes"
+    # And rank 1 can safely rename on top of final (os.replace overwrites)
+    # without breaking rank 0's already-closed write.
+    os.replace(tmp1, final)
+    assert final.read_bytes() == b"rank1-bytes"
+    assert not tmp1.exists()
 
 
 def test_active_shard_exhaustion_matches_rank_stride():

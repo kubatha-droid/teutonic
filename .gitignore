@@ -19,6 +19,7 @@ env/
 *.pt
 *.pth
 *.ckpt
+*.safetensors
 
 # IDE
 .vscode/
@@ -30,5 +31,31 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# Training data and caches
+shards/
+repo_cache/
+shard_cache/
+cache/
+
+# Run outputs
+run_state/
+run_[0-9]*/
+main_run*/
+smoke_ddp_run*/
+sweep_out/
+submissions/
+bench_results/
+
+# Logs
+*.log
 wandb/
 logs/
+
+# Backups / scratch
+*.bak
+
+# Local generated artifacts (deterministic or observable from running code)
+downloaded_shards.json
+diagnose_results.json
+spare_substitutions.log

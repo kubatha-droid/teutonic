@@ -109,8 +109,14 @@ def save_checkpoint(
     loader,                   # InterleavedShardLoader (has get_state())
     rank: int,
     world_size: int,
+    tokens_consumed: Optional[int] = None,
 ) -> None:
     """Save full checkpoint. All ranks gather RNG; rank 0 writes.
+
+    tokens_consumed is the cumulative token count at this checkpoint, used
+    by the tokens-driven cosine schedule. None is accepted for backward
+    compatibility with callers that don't track it yet; the loader will
+    then reconstruct from step count with a warning at resume time.
 
     Layout:
       {out_dir}/step_NNNNNNN.tmp/       during write
@@ -149,6 +155,7 @@ def save_checkpoint(
 
             ckpt = {
                 "step": step,
+                "tokens_consumed": tokens_consumed,
                 "model": raw.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler_step": scheduler_state,
@@ -178,8 +185,15 @@ def load_latest_checkpoint(
     rank: int,
     world_size: int,
     device: torch.device,
-) -> int:
-    """Restore latest checkpoint, returning step number (0 if no ckpt).
+) -> tuple[int, Optional[int]]:
+    """Restore latest checkpoint, returning (step, tokens_consumed).
+
+    tokens_consumed is None when the on-disk checkpoint predates that field
+    (legacy format). Callers should reconstruct from step × tokens_per_step
+    and emit a visible warning in that case — the reconstruction is only
+    accurate if the resuming config matches the saving config.
+
+    Returns (0, None) when no checkpoint exists.
 
     Rank 0 determines which checkpoint to load (from latest.json, falling
     back to scanning step_NNNNNNN/ dirs), then broadcasts the path. All
@@ -225,7 +239,7 @@ def load_latest_checkpoint(
         ckpt_path_str = str(ckpt_path) if ckpt_path is not None else ""
 
     if not ckpt_path_str:
-        return 0
+        return 0, None
 
     ckpt = torch.load(
         ckpt_path_str,
@@ -254,8 +268,13 @@ def load_latest_checkpoint(
 
     loader.restore_state(ckpt["loader"])
 
-    _log(rank, f"resumed from step {ckpt['step']}")
-    return int(ckpt["step"])
+    # tokens_consumed may be absent in legacy (pre-Apr-21) checkpoints.
+    tokens_raw = ckpt.get("tokens_consumed")
+    tokens_consumed = int(tokens_raw) if tokens_raw is not None else None
+
+    _log(rank, f"resumed from step {ckpt['step']} "
+               f"(tokens_consumed={tokens_consumed if tokens_consumed is not None else 'LEGACY'})")
+    return int(ckpt["step"]), tokens_consumed
 
 
 def cleanup_old_full_checkpoints(
@@ -278,6 +297,80 @@ def cleanup_old_full_checkpoints(
     for old in candidates[:-keep]:
         _log(rank, f"cleanup: removing old checkpoint {old.name}")
         shutil.rmtree(old, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# Submission pinning + rolling cleanup
+# --------------------------------------------------------------------------
+
+def _pin_marker_path(out_dir: str | Path, step: int) -> Path:
+    """Sibling marker file for a submission step. Present means 'keep'."""
+    return Path(out_dir) / "submissions" / f"step_{step:07d}.PINNED"
+
+
+def pin_submission(
+    out_dir: str | Path,
+    step: int,
+    reason: str = "manual",
+) -> Path:
+    """Mark a submission checkpoint as pinned — cleanup_old_submissions will
+    never evict a submission whose sibling marker exists.
+
+    The marker file contains the reason and timestamp in plain text so a
+    later debrief can tell why each pinned submission is on disk.
+
+    Intended call sites:
+      - after a local LCB gate passes: reason="local_lcb_passed"
+      - after a chain submission succeeds: reason="chain_submitted"
+      - manual override: reason="manual" (or any free-form string)
+    """
+    marker = _pin_marker_path(out_dir, step)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"reason: {reason}\ntimestamp: {time.time()}\n")
+    return marker
+
+
+def is_pinned(out_dir: str | Path, step: int) -> bool:
+    return _pin_marker_path(out_dir, step).exists()
+
+
+def cleanup_old_submissions(
+    out_dir: str | Path,
+    keep_rolling: int = 10,
+    rank: int = 0,
+) -> None:
+    """Rank 0: keep the `keep_rolling` most-recent submissions + any pinned.
+
+    A submission with a sibling `.PINNED` marker is retained regardless of
+    its rolling-window position. Unpinned submissions outside the rolling
+    window are deleted (the .safetensors file). Metadata in
+    submission_metadata.json is left intact — it's a historical log, not a
+    pointer to live files.
+    """
+    if rank != 0:
+        return
+    sub_dir = Path(out_dir) / "submissions"
+    if not sub_dir.exists():
+        return
+    candidates = sorted([
+        p for p in sub_dir.iterdir()
+        if p.is_file() and p.name.startswith("step_")
+        and p.suffix == ".safetensors"
+    ])
+    if len(candidates) <= keep_rolling:
+        return
+    to_consider = candidates[:-keep_rolling]
+    for old in to_consider:
+        # step_NNNNNNN.safetensors -> step_NNNNNNN.PINNED
+        marker = sub_dir / f"{old.stem}.PINNED"
+        if marker.exists():
+            continue
+        _log(rank, f"cleanup: removing old submission {old.name} "
+                   f"(unpinned, outside rolling-{keep_rolling})")
+        try:
+            old.unlink()
+        except FileNotFoundError:
+            pass
 
 
 # --------------------------------------------------------------------------

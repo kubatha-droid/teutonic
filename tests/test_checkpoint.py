@@ -16,7 +16,10 @@ import torch
 
 from checkpoint import (
     cleanup_old_full_checkpoints,
+    cleanup_old_submissions,
+    is_pinned,
     load_latest_checkpoint,
+    pin_submission,
     save_checkpoint,
     save_submission_checkpoint,
     unwrap_model,
@@ -137,11 +140,13 @@ def test_save_load_roundtrip_preserves_model_optimizer_loader_step(tmp_path):
     opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-4, betas=(0.9, 0.95))
     loader2 = _FakeLoader()
 
-    step = load_latest_checkpoint(
+    step, tokens = load_latest_checkpoint(
         tmp_path, model2, opt2, loader2,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
     assert step == 100
+    # This save path didn't pass tokens_consumed; legacy fallback => None.
+    assert tokens is None
 
     # Model weights must match.
     for p1, p2 in zip(model1.parameters(), model2.parameters()):
@@ -159,11 +164,12 @@ def test_save_load_roundtrip_preserves_model_optimizer_loader_step(tmp_path):
 def test_load_returns_zero_when_no_checkpoints(tmp_path):
     model, opt = _make_model_and_opt()
     loader = _FakeLoader()
-    step = load_latest_checkpoint(
+    step, tokens = load_latest_checkpoint(
         tmp_path, model, opt, loader,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
     assert step == 0
+    assert tokens is None
 
 
 def test_save_is_idempotent_for_same_step(tmp_path):
@@ -194,7 +200,7 @@ def test_load_recovers_from_corrupt_latest_json(tmp_path):
     # Corrupt latest.json.
     (tmp_path / "latest.json").write_text("{not valid json")
 
-    step = load_latest_checkpoint(
+    step, _ = load_latest_checkpoint(
         tmp_path, model, opt, loader,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -212,7 +218,7 @@ def test_load_removes_orphan_tmp_dirs(tmp_path):
     # Break latest.json so scan path fires (which is the one that cleans tmp).
     (tmp_path / "latest.json").unlink()
 
-    step = load_latest_checkpoint(
+    step, _ = load_latest_checkpoint(
         tmp_path, model, opt, loader,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -317,3 +323,125 @@ def test_submission_checkpoint_non_rank_zero_is_noop(tmp_path):
     # Nothing written.
     assert not (tmp_path / "submissions").exists() or \
         not any((tmp_path / "submissions").iterdir())
+
+
+# --------------------------------------------------------------------------
+# tokens_consumed round-trip — prereq 1
+# --------------------------------------------------------------------------
+
+def test_save_load_preserves_tokens_consumed(tmp_path):
+    model, opt = _make_model_and_opt()
+    loader = _FakeLoader()
+    save_checkpoint(tmp_path, step=42, model=model, optimizer=opt,
+                    scheduler_state=42, loader=loader,
+                    rank=0, world_size=1,
+                    tokens_consumed=5_500_000_000)
+
+    model2, opt2 = _make_model_and_opt()
+    loader2 = _FakeLoader()
+    step, tokens = load_latest_checkpoint(
+        tmp_path, model2, opt2, loader2,
+        rank=0, world_size=1, device=torch.device("cpu"),
+    )
+    assert step == 42
+    assert tokens == 5_500_000_000
+
+
+def test_legacy_ckpt_returns_none_tokens(tmp_path):
+    """A checkpoint written before tokens_consumed was added must load with
+    tokens=None so the trainer can reconstruct (and warn) rather than silently
+    read a zero or corrupt value."""
+    model, opt = _make_model_and_opt()
+    loader = _FakeLoader()
+    save_checkpoint(tmp_path, step=100, model=model, optimizer=opt,
+                    scheduler_state=100, loader=loader,
+                    rank=0, world_size=1)  # no tokens_consumed
+
+    # Rewrite the ckpt dict without tokens_consumed to simulate a truly
+    # legacy file (older than this migration).
+    ckpt_path = tmp_path / "step_0000100" / "state.pt"
+    ckpt = torch.load(ckpt_path, weights_only=False)
+    assert "tokens_consumed" in ckpt  # current default adds the key
+    del ckpt["tokens_consumed"]
+    torch.save(ckpt, ckpt_path)
+
+    model2, opt2 = _make_model_and_opt()
+    loader2 = _FakeLoader()
+    step, tokens = load_latest_checkpoint(
+        tmp_path, model2, opt2, loader2,
+        rank=0, world_size=1, device=torch.device("cpu"),
+    )
+    assert step == 100
+    assert tokens is None
+
+
+# --------------------------------------------------------------------------
+# Submission pinning + rolling cleanup
+# --------------------------------------------------------------------------
+
+def _populate_submissions(tmp_path, steps):
+    model, _ = _make_model_and_opt()
+    for s in steps:
+        save_submission_checkpoint(tmp_path, step=s, model=model, rank=0,
+                                   tokens_trained=s * 131_072)
+
+
+def test_pin_submission_creates_marker(tmp_path):
+    _populate_submissions(tmp_path, [1000])
+    marker = pin_submission(tmp_path, 1000, reason="local_lcb_passed")
+    assert marker.exists()
+    assert "local_lcb_passed" in marker.read_text()
+    assert is_pinned(tmp_path, 1000)
+    assert not is_pinned(tmp_path, 2000)
+
+
+def test_cleanup_old_submissions_rolling(tmp_path):
+    steps = [1000, 2000, 3000, 4000, 5000]
+    _populate_submissions(tmp_path, steps)
+    cleanup_old_submissions(tmp_path, keep_rolling=2, rank=0)
+    remaining = sorted(
+        p.name for p in (tmp_path / "submissions").iterdir()
+        if p.suffix == ".safetensors"
+    )
+    assert remaining == ["step_0004000.safetensors", "step_0005000.safetensors"]
+
+
+def test_cleanup_respects_pinned(tmp_path):
+    """A pinned submission outside the rolling window is kept."""
+    steps = [1000, 2000, 3000, 4000, 5000]
+    _populate_submissions(tmp_path, steps)
+    pin_submission(tmp_path, 1000, reason="chain_submitted")
+    pin_submission(tmp_path, 2000, reason="local_lcb_passed")
+    cleanup_old_submissions(tmp_path, keep_rolling=2, rank=0)
+    remaining = sorted(
+        p.name for p in (tmp_path / "submissions").iterdir()
+        if p.suffix == ".safetensors"
+    )
+    # Pinned 1000 + pinned 2000 + rolling last 2 (4000, 5000).
+    # 3000 is unpinned AND outside rolling window => evicted.
+    assert remaining == [
+        "step_0001000.safetensors",
+        "step_0002000.safetensors",
+        "step_0004000.safetensors",
+        "step_0005000.safetensors",
+    ]
+
+
+def test_cleanup_submissions_noop_when_fewer_than_keep(tmp_path):
+    _populate_submissions(tmp_path, [1000, 2000])
+    cleanup_old_submissions(tmp_path, keep_rolling=10, rank=0)
+    remaining = sorted(
+        p.name for p in (tmp_path / "submissions").iterdir()
+        if p.suffix == ".safetensors"
+    )
+    assert remaining == ["step_0001000.safetensors", "step_0002000.safetensors"]
+
+
+def test_cleanup_submissions_non_rank_zero_is_noop(tmp_path):
+    _populate_submissions(tmp_path, [1000, 2000, 3000])
+    cleanup_old_submissions(tmp_path, keep_rolling=1, rank=1)
+    remaining = sorted(
+        p.name for p in (tmp_path / "submissions").iterdir()
+        if p.suffix == ".safetensors"
+    )
+    assert len(remaining) == 3

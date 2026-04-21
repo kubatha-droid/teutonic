@@ -77,6 +77,7 @@ from shard_loader import (
 )
 from checkpoint import (
     cleanup_old_full_checkpoints,
+    cleanup_old_submissions,
     load_latest_checkpoint,
     save_checkpoint,
     save_submission_checkpoint,
@@ -111,7 +112,14 @@ DEFAULTS = {
     "cache_retain": 2,
     "seed": 42,
     "n_spare_shards": 9,
-    "target_tokens": 150_000_000_000,
+    "playlist_tokens": 150_000_000_000,
+    # total_tokens sizes the cosine LR schedule. Decoupled from
+    # playlist_tokens because the schedule horizon can legitimately differ
+    # from the amount of data enumerated (e.g., 150B-shaped schedule but the
+    # run stops at 50B — see --stop-at-tokens).
+    "total_tokens": 150_000_000_000,
+    "stop_at_tokens": 0,
+    "keep_last_n_submissions": 10,
     # model — Teutonic-III seed king (HF repo id or local path both accepted
     # by AutoModelForCausalLM.from_pretrained).
     "king_dir": "unconst/Teutonic-III",
@@ -259,11 +267,20 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
 # LR schedule — cosine with linear warmup, floor at min_lr
 # ==========================================================================
 
-def lr_at_step(step: int, peak_lr: float, min_lr: float,
-               warmup_steps: int, total_steps: int) -> float:
-    if step < warmup_steps:
-        return peak_lr * (step + 1) / max(1, warmup_steps)
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+def lr_at_tokens(tokens_consumed: int, peak_lr: float, min_lr: float,
+                 warmup_tokens: int, total_tokens: int) -> float:
+    """Cosine LR with linear warmup, driven by cumulative token count.
+
+    Decoupling LR from step count means the curve is invariant across
+    world-size changes: a 2x→8x resume lands on the same LR at the same
+    cumulative tokens, not a shifted one because step granularity changed.
+
+    Warmup region: tokens_consumed in [0, warmup_tokens). Cosine region:
+    tokens_consumed in [warmup_tokens, total_tokens]. Past total_tokens
+    the schedule clamps to min_lr (cosine is at its trough)."""
+    if tokens_consumed < warmup_tokens:
+        return peak_lr * tokens_consumed / max(1, warmup_tokens)
+    progress = (tokens_consumed - warmup_tokens) / max(1, total_tokens - warmup_tokens)
     progress = min(progress, 1.0)
     cos = 0.5 * (1.0 + math.cos(math.pi * progress))
     return min_lr + (peak_lr - min_lr) * cos
@@ -293,7 +310,7 @@ def load_or_create_playlist(args, rank: int, world_size: int) -> ShardPlaylist:
         playlist_path.parent.mkdir(parents=True, exist_ok=True)
         ShardPlaylist.generate(
             manifest, exclude,
-            target_tokens=args.target_tokens,
+            target_tokens=args.playlist_tokens,
             n_spare_shards=args.n_spare_shards,
             seed=args.seed,
             output_path=str(playlist_path),
@@ -372,7 +389,12 @@ def train(args):
     )
 
     # ---- Resume ------------------------------------------------------
-    start_step = load_latest_checkpoint(
+    # Returns (step, tokens_consumed). tokens_consumed is None for legacy
+    # checkpoints saved before this field was added — in that case we
+    # reconstruct from step × tokens_per_step and warn loudly, because the
+    # reconstruction is only accurate if the resumed run uses the same
+    # world_size/mb/ga/seq_len as the saving run.
+    start_step, start_tokens = load_latest_checkpoint(
         out_dir, model, optimizer, loader, rank, world_size, device,
     )
 
@@ -415,10 +437,60 @@ def train(args):
 
     global_tokens_per_step = args.micro_batch * args.accum * args.seq_len * world_size
 
+    # Reconstruct tokens_consumed from legacy checkpoint if needed. Reconstruction
+    # is exact only if the loading config matches the saving config (same
+    # world_size/mb/ga/seq_len); warn loudly so a world-size-change resume is
+    # caught rather than silently giving a wrong LR.
+    if start_tokens is None:
+        tokens_consumed = start_step * global_tokens_per_step
+        if start_step > 0:
+            log(rank, f"WARNING: legacy checkpoint lacks tokens_consumed; "
+                      f"reconstructing from step ({start_step}) × "
+                      f"tokens_per_step ({global_tokens_per_step:,}) = "
+                      f"{tokens_consumed:,}. Resume onto a different "
+                      f"world_size/mb/ga/seq_len than the one that wrote this "
+                      f"checkpoint will produce an inaccurate LR.")
+    else:
+        tokens_consumed = int(start_tokens)
+        log(rank, f"resumed at tokens_consumed={tokens_consumed:,} "
+                  f"(total_tokens={args.total_tokens:,}, "
+                  f"progress={tokens_consumed/args.total_tokens:.3%})")
+
+    # Warmup in tokens (derived from --warmup-steps at current world_size).
+    # This value is only consulted while tokens_consumed < warmup_tokens;
+    # every realistic world-size-change resume will be well past warmup by
+    # then, so the derivation inconsistency across world sizes doesn't affect
+    # any active cosine-region calculation.
+    warmup_tokens = args.warmup_steps * global_tokens_per_step
+
+    def _save_full_ckpt(reason: str) -> None:
+        log(rank, f"saving full checkpoint at step {step} "
+                  f"(tokens={tokens_consumed:,}, reason={reason})")
+        save_checkpoint(out_dir, step, model, optimizer,
+                        scheduler_state=step, loader=loader,
+                        tokens_consumed=tokens_consumed,
+                        rank=rank, world_size=world_size)
+        cleanup_old_full_checkpoints(out_dir, keep=args.keep_last_n_full, rank=rank)
+
+    def _save_sub_ckpt() -> None:
+        save_submission_checkpoint(
+            out_dir, step, model, rank,
+            tokens_trained=tokens_consumed,
+            probe_config_from=args.king_dir,
+            probe_device=f"cuda:{local_rank}" if device.type == "cuda" else "cpu",
+        )
+        cleanup_old_submissions(
+            out_dir, keep_rolling=args.keep_last_n_submissions, rank=rank,
+        )
+
     while step < args.train_steps:
         step += 1
-        lr = lr_at_step(step, args.peak_lr, args.min_lr,
-                        args.warmup_steps, args.train_steps)
+        # LR at this step = LR at the tokens consumed by the END of this step
+        # (matching the original step-indexed behavior where step is 1-indexed
+        # when evaluated).
+        tokens_after_step = tokens_consumed + global_tokens_per_step
+        lr = lr_at_tokens(tokens_after_step, args.peak_lr, args.min_lr,
+                          warmup_tokens, args.total_tokens)
         for g in optimizer.param_groups:
             g["lr"] = lr
 
@@ -444,6 +516,11 @@ def train(args):
         ).item()
         optimizer.step()
 
+        # Token counter advances only after optimizer.step() returns. A
+        # microbatch that merely accumulated grads doesn't count; only a
+        # completed optimizer update does.
+        tokens_consumed += global_tokens_per_step
+
         step_loss = step_loss_sum / args.accum
         win_loss_sum += step_loss
         win_count += 1
@@ -460,6 +537,7 @@ def train(args):
             with open(traj_path, "a") as f:
                 f.write(json.dumps({
                     "step": step, "lr": lr,
+                    "tokens": tokens_consumed,
                     "loss": step_loss_avg, "grad": grad_norm,
                 }) + "\n")
 
@@ -479,42 +557,34 @@ def train(args):
 
         # Full checkpoint (resume-shaped).
         if step % args.full_ckpt_every_steps == 0:
-            log(rank, f"saving full checkpoint at step {step}")
-            save_checkpoint(out_dir, step, model, optimizer,
-                            scheduler_state=step, loader=loader,
-                            rank=rank, world_size=world_size)
-            cleanup_old_full_checkpoints(out_dir, keep=args.keep_last_n_full, rank=rank)
+            _save_full_ckpt(reason="cadence")
 
         # Submission checkpoint (bf16 weights only).
         if step % args.submission_ckpt_every_steps == 0:
-            tokens_trained = step * global_tokens_per_step
-            save_submission_checkpoint(
-                out_dir, step, model, rank,
-                tokens_trained=tokens_trained,
-                probe_config_from=args.king_dir,
-                probe_device=f"cuda:{local_rank}" if device.type == "cuda" else "cpu",
-            )
+            _save_sub_ckpt()
 
         if args.stop_at_step and step >= args.stop_at_step:
             log(rank, f"stop-at-step={args.stop_at_step} reached; exiting")
             break
+        if args.stop_at_tokens and tokens_consumed >= args.stop_at_tokens:
+            log(rank, f"stop-at-tokens={args.stop_at_tokens:,} reached "
+                      f"(tokens_consumed={tokens_consumed:,}); exiting")
+            break
 
-    # Final checkpoint on any exit path (natural end OR --stop-at-step) when
-    # the last step wasn't already a ckpt boundary. This is needed so that
-    # `--stop-at-step 1900` with `--checkpoint-every 1000` still produces the
-    # step-1900 checkpoint (otherwise only step-1000 exists and resume loses
-    # 900 steps of progress).
-    if step > start_step and step % args.full_ckpt_every_steps != 0:
-        log(rank, f"saving final checkpoint at exit step {step}")
-        save_checkpoint(out_dir, step, model, optimizer,
-                        scheduler_state=step, loader=loader,
-                        rank=rank, world_size=world_size)
-        save_submission_checkpoint(
-            out_dir, step, model, rank,
-            tokens_trained=step * global_tokens_per_step,
-            probe_config_from=args.king_dir,
-            probe_device=f"cuda:{local_rank}" if device.type == "cuda" else "cpu",
-        )
+    # Final checkpoints on exit. Each cadence handled independently so that
+    # stopping at a step that happens to coincide with one cadence (say, full)
+    # but not the other (submission) still produces both artifacts. The
+    # cadence-writes above already fired at exact boundaries; here we only
+    # save what hasn't been written yet.
+    if step > start_step:
+        need_full = step % args.full_ckpt_every_steps != 0
+        need_sub = step % args.submission_ckpt_every_steps != 0
+        if need_full:
+            _save_full_ckpt(reason="final-on-exit")
+        if need_sub:
+            log(rank, f"saving final submission at exit step {step} "
+                      f"(tokens={tokens_consumed:,})")
+            _save_sub_ckpt()
 
     if dist.is_available() and dist.is_initialized():
         dist.barrier()
@@ -576,7 +646,31 @@ def main():
     p.add_argument("--cache-retain", type=int, default=DEFAULTS["cache_retain"])
     p.add_argument("--seed", type=int, default=DEFAULTS["seed"])
     p.add_argument("--n-spare-shards", type=int, default=DEFAULTS["n_spare_shards"])
-    p.add_argument("--target-tokens", type=int, default=DEFAULTS["target_tokens"])
+    # Token budgets. Playlist-tokens sizes the shard playlist (how much data
+    # to enumerate). Total-tokens sizes the cosine LR schedule. Stop-at-tokens
+    # triggers a soft exit with a final full ckpt + submission + probe once
+    # cumulative tokens_consumed reaches the threshold. All three can differ:
+    # a 150B-shaped schedule that stops at 50B consumes a 150B playlist only
+    # as far as it needs to.
+    p.add_argument("--playlist-tokens", "--target-tokens",
+                   dest="playlist_tokens", type=int,
+                   default=DEFAULTS["playlist_tokens"],
+                   help="Sizes the shard playlist. --target-tokens is the "
+                        "deprecated alias (warn-on-use).")
+    p.add_argument("--total-tokens", type=int,
+                   default=DEFAULTS["total_tokens"],
+                   help="Sizes the cosine LR schedule (peak_lr → min_lr "
+                        "over this many tokens).")
+    p.add_argument("--stop-at-tokens", type=int,
+                   default=DEFAULTS["stop_at_tokens"],
+                   help="Soft exit when cumulative tokens_consumed >= this. "
+                        "Triggers final full ckpt + submission + probe + "
+                        "exit 0. 0 = disabled.")
+    p.add_argument("--keep-last-n-submissions", type=int,
+                   default=DEFAULTS["keep_last_n_submissions"],
+                   help="Rolling retention of submission checkpoints. Any "
+                        "submission with a sibling .PINNED marker is kept "
+                        "regardless of rolling window position.")
 
     # Stack toggles — Teutonic-III defaults Liger OFF + compile OFF + sdpa.
     # Liger support for Gemma4 is unverified; FA2 may not compile cleanly
@@ -594,6 +688,11 @@ def main():
     p.add_argument("--log-every", type=int, default=DEFAULTS["log_every"])
 
     args = p.parse_args()
+
+    if "--target-tokens" in sys.argv:
+        print("WARNING: --target-tokens is deprecated; use --playlist-tokens. "
+              "The old name will continue to work for one release.",
+              file=sys.stderr, flush=True)
 
     if args.ckpt_every is not None:
         args.full_ckpt_every_steps = args.ckpt_every

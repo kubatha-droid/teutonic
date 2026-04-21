@@ -187,7 +187,12 @@ class ShardPlaylist:
         seed: int = 42,
         output_path: Optional[str] = None,
     ) -> "ShardPlaylist":
-        # 1. Collect eligible (shard_id, n_tokens) from manifest in manifest order.
+        # 1. Collect eligible (shard_id, n_tokens) from manifest, then
+        #    sort by shard_id for canonical ordering.
+        #    Manifest's native order is NOT stable across ingest runs
+        #    (observed: IDs interleave when upstream resumes from a
+        #    checkpoint). Sorting makes the playlist a pure function of
+        #    (seed, eligible_ID_set), independent of manifest insertion order.
         #    Do NOT iterate range(N) — manifest IDs are sparse.
         entries: list[tuple[int, int]] = []
         for s in manifest["shards"]:
@@ -197,6 +202,7 @@ class ShardPlaylist:
             entries.append((sid, int(s["n_tokens"])))
         if not entries:
             raise ValueError("No eligible shards after exclusion")
+        entries.sort(key=lambda e: e[0])
 
         # 2. Deterministic permutation.
         rng = np.random.default_rng(seed)

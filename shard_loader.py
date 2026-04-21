@@ -96,6 +96,48 @@ def _sha256_file(path: Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def _retry_delay(attempt: int, base: float = 5.0, cap: float = 60.0) -> float:
+    """Exponential backoff capped at `cap` seconds. attempt is 1-indexed."""
+    return min(base * (2 ** (attempt - 1)), cap)
+
+
+def _is_transient_http_error(exc: BaseException) -> bool:
+    """Retry on network timeouts, connection errors, and 5xx server errors.
+    Do NOT retry on 4xx (permanent) or other errors (programming bugs)."""
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        resp = getattr(exc, "response", None)
+        return resp is not None and resp.status_code >= 500
+    return False
+
+
+def fetch_manifest(url: str = MANIFEST_URL, max_attempts: int = 5,
+                   request_timeout: float = 30.0) -> dict:
+    """Fetch the v2 manifest JSON from S3 with retries on transient errors.
+
+    Hippius S3 has been observed to return intermittent timeouts (~1/3 of
+    requests) while staying functionally up. Retry on Timeout / Connection
+    / 5xx; surface any 4xx immediately."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            r = requests.get(url, timeout=request_timeout)
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            last_exc = e
+            if not _is_transient_http_error(e) or attempt == max_attempts:
+                raise
+            delay = _retry_delay(attempt)
+            log.warning(
+                "manifest fetch attempt %d/%d failed (%r); retrying in %.0fs",
+                attempt, max_attempts, e, delay,
+            )
+            time.sleep(delay)
+    raise RuntimeError("unreachable") from last_exc  # pragma: no cover
+
+
 # --------------------------------------------------------------------------
 # ShardPlaylist — immutable training playlist
 # --------------------------------------------------------------------------
@@ -353,8 +395,12 @@ class InterleavedShardLoader:
     def _shard_path(self, shard_id: int) -> Path:
         return self.cache_dir / f"shard_{shard_id:06d}.npy"
 
-    def _download_shard(self, shard_id: int) -> None:
-        """Stream, checksum-verify, atomic rename. Idempotent if cached."""
+    def _download_shard(self, shard_id: int, max_attempts: int = 5) -> None:
+        """Stream, checksum-verify, atomic rename. Idempotent if cached.
+
+        Retries on transient network errors (Timeout/Connection/5xx).
+        Checksum mismatch is NOT retried (indicates corrupt upstream or
+        stale manifest — retrying would loop forever)."""
         final = self._shard_path(shard_id)
         if final.exists():
             return
@@ -362,36 +408,52 @@ class InterleavedShardLoader:
             if final.exists():
                 return
             if shard_id not in self.manifest_by_id:
-                raise RuntimeError(
-                    f"shard {shard_id} not present in manifest"
-                )
+                raise RuntimeError(f"shard {shard_id} not present in manifest")
             expected_sha = self.manifest_by_id[shard_id]["sha256"]
             url = SHARD_URL_TEMPLATE.format(shard_id)
             tmp = self.cache_dir / f"shard_{shard_id:06d}.npy.downloading"
-            log.info("downloading shard %d from %s", shard_id, url)
-            t0 = time.time()
-            try:
-                with requests.get(url, stream=True, timeout=120) as r:
-                    r.raise_for_status()
-                    with open(tmp, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=8 * 1024 * 1024):
-                            if chunk:
-                                f.write(chunk)
-            except Exception:
+
+            last_exc: Optional[BaseException] = None
+            for attempt in range(1, max_attempts + 1):
                 if tmp.exists():
                     tmp.unlink()
-                raise
-            actual_sha = _sha256_file(tmp)
-            if actual_sha != expected_sha:
-                tmp.unlink()
-                raise RuntimeError(
-                    f"checksum mismatch for shard {shard_id}: "
-                    f"expected {expected_sha[:16]}..., got {actual_sha[:16]}..."
-                )
-            os.replace(tmp, final)
-            dt = time.time() - t0
-            size_gb = final.stat().st_size / 1e9
-            log.info("downloaded shard %d (%.2f GB in %.1fs)", shard_id, size_gb, dt)
+                t0 = time.time()
+                try:
+                    log.info("downloading shard %d (attempt %d/%d)",
+                             shard_id, attempt, max_attempts)
+                    with requests.get(url, stream=True, timeout=120) as r:
+                        r.raise_for_status()
+                        with open(tmp, "wb") as f:
+                            for chunk in r.iter_content(chunk_size=8 * 1024 * 1024):
+                                if chunk:
+                                    f.write(chunk)
+                    actual_sha = _sha256_file(tmp)
+                    if actual_sha != expected_sha:
+                        tmp.unlink()
+                        raise RuntimeError(
+                            f"checksum mismatch for shard {shard_id}: "
+                            f"expected {expected_sha[:16]}..., "
+                            f"got {actual_sha[:16]}..."
+                        )
+                    os.replace(tmp, final)
+                    dt = time.time() - t0
+                    size_gb = final.stat().st_size / 1e9
+                    log.info("downloaded shard %d (%.2f GB in %.1fs)",
+                             shard_id, size_gb, dt)
+                    return
+                except Exception as e:
+                    last_exc = e
+                    if tmp.exists():
+                        tmp.unlink()
+                    if not _is_transient_http_error(e) or attempt == max_attempts:
+                        raise
+                    delay = _retry_delay(attempt)
+                    log.warning(
+                        "shard %d attempt %d/%d failed (%r); retrying in %.0fs",
+                        shard_id, attempt, max_attempts, e, delay,
+                    )
+                    time.sleep(delay)
+            raise RuntimeError("unreachable") from last_exc  # pragma: no cover
 
     # ---- active-shard materialization -----------------------------------
 

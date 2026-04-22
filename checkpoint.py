@@ -531,6 +531,26 @@ def save_submission_checkpoint(
         for k, v in raw.state_dict().items()
     }
 
+    # Strip tied lm_head at save time to match the HF save_pretrained layout
+    # (which the seed king uses: 311 tensors, no lm_head). Our state_dict
+    # snapshot materializes lm_head.weight as a separate tensor even though
+    # it's tied to embed_tokens.weight — writing both wastes ~1.2 GB per
+    # submission (262144 × 2304 × 2 bytes) and makes our tensor set differ
+    # from the king's. Loaders restoring via from_pretrained or
+    # from_config+load_state_dict(strict=False) re-tie lm_head at model
+    # init, so dropping it here is semantically identity.
+    #
+    # Degrades gracefully on toy models with no .config or no
+    # tie_word_embeddings attribute (existing tests use nn.Sequential
+    # which has neither): no strip, no error.
+    cfg = getattr(raw, "config", None)
+    if (cfg is not None
+            and getattr(cfg, "tie_word_embeddings", False)
+            and "lm_head.weight" in state_dict):
+        del state_dict["lm_head.weight"]
+        _log(rank, f"submission step={step}: stripped tied lm_head.weight "
+                   f"(matches king layout; {len(state_dict)} tensors)")
+
     final = sub_dir / f"step_{step:07d}.safetensors"
     tmp = sub_dir / f"step_{step:07d}.safetensors.tmp"
     save_file(state_dict, str(tmp))

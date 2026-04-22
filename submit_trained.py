@@ -259,12 +259,18 @@ def main() -> int:
 
     # Normalize tied-embedding layout. HF's save_pretrained omits lm_head.weight
     # when config.tie_word_embeddings is true (it's aliased to embed_tokens),
-    # so king's safetensors has 311 tensors. Our save_submission_checkpoint
-    # materializes the full state_dict including the duplicate lm_head. If we
-    # ship both, the HF repo carries ~1.2 GB of redundant data per submission
-    # and the challenger tensor set differs from king's — validator tolerant
-    # loaders still work, but strict ones might not. Strip the duplicate here
-    # to exactly match king's layout.
+    # so king's safetensors has 311 tensors. Strip the duplicate here to match
+    # king's layout.
+    #
+    # NOTE: checkpoint.py::save_submission_checkpoint now strips lm_head.weight
+    # at save time (Task 1, April 22). For any submission produced after that,
+    # this block is a no-op — `dropped` is empty, `if dropped:` short-circuits,
+    # no rewrite happens. Retained defensively for:
+    #   (a) submissions saved BEFORE the save-side strip landed (still on disk
+    #       and still valid for chain submission);
+    #   (b) external safetensors files passed via --submission-path that
+    #       weren't produced by our save_submission_checkpoint.
+    # Can be removed in a future cleanup once no pre-strip submissions remain.
     with open(stage / "config.json") as f:
         stage_cfg = json.load(f)
     if stage_cfg.get("tie_word_embeddings"):

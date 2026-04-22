@@ -445,3 +445,195 @@ def test_cleanup_submissions_non_rank_zero_is_noop(tmp_path):
         if p.suffix == ".safetensors"
     )
     assert len(remaining) == 3
+
+
+# --------------------------------------------------------------------------
+# Tied lm_head strip at save time (Task 1): matches HF save_pretrained layout
+# --------------------------------------------------------------------------
+
+def test_save_submission_strips_tied_lm_head(tmp_path):
+    """When config.tie_word_embeddings=True on the training model,
+    save_submission_checkpoint must drop lm_head.weight from the saved
+    file (matches the HF save_pretrained convention, matches the seed
+    king's layout, saves ~1.2 GB per submission for Gemma4-scale vocabs).
+
+    The saved file must still load cleanly via from_config +
+    load_state_dict(strict=False), with HF re-tying lm_head to
+    embed_tokens at model init.
+    """
+    from safetensors.torch import load_file
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    # Tiny GPT-2 with tie_word_embeddings=True (the default). GPT-2 has
+    # the same lm_head ↔ embed_tokens tying shape Gemma4 uses.
+    cfg = GPT2Config(
+        vocab_size=64, n_positions=32, n_embd=16,
+        n_layer=2, n_head=2, tie_word_embeddings=True,
+    )
+    assert cfg.tie_word_embeddings is True
+    model = GPT2LMHeadModel(cfg)
+
+    # Sanity: source state_dict DOES have lm_head.weight (it's a view of
+    # embed_tokens, but state_dict() materializes both keys).
+    sd_full = model.state_dict()
+    assert "lm_head.weight" in sd_full, (
+        "precondition violated: GPT2 state_dict should include lm_head.weight"
+    )
+    expected_present = "transformer.wte.weight"  # embed_tokens in GPT-2
+    assert expected_present in sd_full
+
+    # Save via save_submission_checkpoint.
+    path = save_submission_checkpoint(
+        tmp_path, step=42, model=model, rank=0,
+        tokens_trained=1_000,
+    )
+    assert path is not None and path.exists()
+
+    # Saved file must NOT contain lm_head.weight.
+    saved = load_file(str(path))
+    assert "lm_head.weight" not in saved, (
+        f"strip failed: lm_head.weight still present in {path.name} "
+        f"(saved keys: {sorted(saved.keys())[:6]}...)"
+    )
+    # And must still contain its tied partner.
+    assert expected_present in saved
+
+    # Round-trip: instantiate from_config, load, no errors.
+    model2 = GPT2LMHeadModel(cfg)
+    result = model2.load_state_dict(saved, strict=False)
+    # Expected: lm_head.weight is "missing" from the safetensors file, but
+    # model2's lm_head is auto-tied by HF at __init__ so the tensor IS
+    # present on the model — just points at embed_tokens. load_state_dict
+    # with strict=False tolerates missing keys.
+    assert "lm_head.weight" in result.missing_keys, (
+        f"expected lm_head.weight in missing_keys on strict=False load, "
+        f"got: {result.missing_keys}"
+    )
+    assert result.unexpected_keys == [], (
+        f"unexpected keys on load: {result.unexpected_keys}"
+    )
+
+    # Forward pass works end-to-end (tying is live).
+    with torch.no_grad():
+        inp = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        out = model2(inp)
+        assert out.logits.shape == (1, 4, 64)
+        assert torch.isfinite(out.logits).all()
+
+
+def test_save_submission_no_strip_without_config(tmp_path):
+    """Toy models without a HF-style `.config.tie_word_embeddings` must pass
+    through unchanged — no strip, no crash. This preserves the existing
+    test suite's ability to use `torch.nn.Sequential` fixtures."""
+    from safetensors.torch import load_file
+
+    model, _ = _make_model_and_opt()  # nn.Sequential, no .config
+    assert not hasattr(model, "config")
+    path = save_submission_checkpoint(
+        tmp_path, step=7, model=model, rank=0,
+    )
+    assert path is not None and path.exists()
+    saved = load_file(str(path))
+    # All original keys preserved (no "lm_head.weight" was there to begin
+    # with, so the strip branch simply doesn't fire).
+    original_keys = set(model.state_dict().keys())
+    assert set(saved.keys()) == original_keys
+
+
+def test_save_submission_stripped_vs_unstripped_logits_match(tmp_path):
+    """Semantic-equivalence test for the strip: loading a stripped vs
+    unstripped submission of the SAME weights must produce identical
+    logits on deterministic input (tied weights are auto-retied by HF at
+    load-time, so the strip is an identity transform on the model).
+
+    Tolerance: max absolute logit diff < 0.01. Any larger delta means the
+    load path isn't auto-retying correctly.
+    """
+    from safetensors.torch import load_file, save_file
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    cfg = GPT2Config(
+        vocab_size=64, n_positions=32, n_embd=16,
+        n_layer=2, n_head=2, tie_word_embeddings=True,
+    )
+    # Deterministic weights.
+    torch.manual_seed(0xA55A)
+    src = GPT2LMHeadModel(cfg)
+    src.eval()
+
+    # Path A: save via save_submission_checkpoint (strip active).
+    path_stripped = save_submission_checkpoint(
+        tmp_path, step=1, model=src, rank=0,
+    )
+    assert path_stripped is not None
+
+    # Path B: save the full state_dict WITHOUT stripping, to compare.
+    full_sd = {
+        k: v.detach().to(torch.bfloat16).cpu().contiguous()
+        for k, v in src.state_dict().items()
+    }
+    assert "lm_head.weight" in full_sd  # precondition
+    path_unstripped = tmp_path / "unstripped.safetensors"
+    save_file(full_sd, str(path_unstripped))
+
+    # Sanity: saved key counts differ by exactly 1 (lm_head.weight).
+    stripped_keys = set(load_file(str(path_stripped)).keys())
+    unstripped_keys = set(load_file(str(path_unstripped)).keys())
+    assert unstripped_keys - stripped_keys == {"lm_head.weight"}
+
+    # Load both into fresh models via the same pattern probe_check and
+    # eval_vs_king use: from_config → load_state_dict(strict=False).
+    m_stripped = GPT2LMHeadModel(cfg)
+    m_stripped.eval()
+    r1 = m_stripped.load_state_dict(load_file(str(path_stripped)), strict=False)
+    assert "lm_head.weight" in r1.missing_keys
+    assert r1.unexpected_keys == []
+
+    m_unstripped = GPT2LMHeadModel(cfg)
+    m_unstripped.eval()
+    r2 = m_unstripped.load_state_dict(load_file(str(path_unstripped)), strict=False)
+    assert r2.missing_keys == []
+    assert r2.unexpected_keys == []
+
+    # Deterministic real-token sequence (not random): use a fixed id list
+    # that covers the whole vocab range and avoids any special-token
+    # behavior.
+    inp = torch.tensor([[3, 17, 41, 2, 55, 9, 12, 0, 31, 22]], dtype=torch.long)
+    with torch.no_grad():
+        out_stripped = m_stripped(inp).logits
+        out_unstripped = m_unstripped(inp).logits
+
+    assert out_stripped.shape == out_unstripped.shape == (1, 10, 64)
+    max_abs_diff = (out_stripped - out_unstripped).abs().max().item()
+    assert max_abs_diff < 0.01, (
+        f"stripped vs unstripped logits diverge: max_abs_diff={max_abs_diff:.6f} "
+        f"(expected < 0.01). The load path may not be auto-retying "
+        f"lm_head to embed_tokens correctly."
+    )
+
+
+def test_save_submission_no_strip_when_not_tied(tmp_path):
+    """If a model has a .config.tie_word_embeddings=False, do not strip —
+    lm_head in that case is an independent tensor that the loader cannot
+    reconstruct from embed_tokens."""
+    from safetensors.torch import load_file
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    cfg = GPT2Config(
+        vocab_size=64, n_positions=32, n_embd=16,
+        n_layer=2, n_head=2, tie_word_embeddings=False,
+    )
+    model = GPT2LMHeadModel(cfg)
+    # With tie_word_embeddings=False, force untying by overwriting the
+    # lm_head weight with a DIFFERENT tensor to ensure it's a distinct
+    # parameter that must be preserved on save.
+    with torch.no_grad():
+        model.lm_head.weight.copy_(torch.randn_like(model.lm_head.weight))
+
+    path = save_submission_checkpoint(
+        tmp_path, step=13, model=model, rank=0,
+    )
+    saved = load_file(str(path))
+    assert "lm_head.weight" in saved, (
+        "untied lm_head.weight must be preserved in saved file"
+    )

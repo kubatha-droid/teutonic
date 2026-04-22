@@ -166,8 +166,12 @@ def main() -> int:
     ap.add_argument("--eval-shards-config",
                     default="~/teutonic/eval_shards.json",
                     help="Path to eval_shards.json")
-    ap.add_argument("--n", type=int, default=100,
-                    help="Number of sequences to evaluate. Default: 100.")
+    ap.add_argument("--n", type=int, default=20000,
+                    help="Number of sequences to evaluate. Each is seq_len "
+                         "tokens (default 2048). Validator uses 20000 — "
+                         "anything smaller undersamples and variance "
+                         "dominates, making local LCB results non-protective. "
+                         "For a quick smoke test, pass --n 500 explicitly.")
     ap.add_argument("--delta", type=float, default=0.01,
                     help="LCB accept threshold. Validator: 0.01.")
     ap.add_argument("--alpha", type=float, default=0.001,

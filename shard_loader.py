@@ -24,6 +24,7 @@ salted per-process since Python 3.3 and would break resume.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -438,7 +439,19 @@ class InterleavedShardLoader:
 
         Retries on transient network errors (Timeout/Connection/5xx).
         Checksum mismatch is NOT retried (indicates corrupt upstream or
-        stale manifest — retrying would loop forever)."""
+        stale manifest — retrying would loop forever).
+
+        Two levels of serialization:
+        - `self._download_lock` is a threading.Lock — serializes downloads
+          of the same shard across threads within this rank (prefetch
+          thread + training thread).
+        - `fcntl.flock` on a per-shard lock file — serializes downloads
+          across DDP ranks sharing the same cache_dir. Without it, 8 ranks
+          all see `final.exists() == False` simultaneously and each pulls
+          its own copy from Hippius (8× bandwidth, 128 concurrent HTTPS
+          connections). With it, one rank downloads, others wait on the
+          lock then find the completed file in cache.
+        """
         final = self._shard_path(shard_id)
         if final.exists():
             return
@@ -447,51 +460,80 @@ class InterleavedShardLoader:
                 return
             if shard_id not in self.manifest_by_id:
                 raise RuntimeError(f"shard {shard_id} not present in manifest")
-            expected_sha = self.manifest_by_id[shard_id]["sha256"]
-            url = SHARD_URL_TEMPLATE.format(shard_id)
-            tmp = self._tmp_download_path(shard_id)
 
-            last_exc: Optional[BaseException] = None
-            for attempt in range(1, max_attempts + 1):
+            # Inter-process lock: one downloader at a time per shard_id
+            # across all ranks on this host. Other ranks block here; when
+            # they acquire the lock they re-check `final.exists()` and
+            # skip the download if the leader already populated the cache.
+            lock_path = final.with_suffix(".npy.dl_lock")
+            with open(lock_path, "w") as lock_f:
+                t_lock = time.time()
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                lock_wait_s = time.time() - t_lock
+                if lock_wait_s > 1.0:
+                    log.info(
+                        "shard %d: waited %.1fs for flock (another rank was "
+                        "downloading)", shard_id, lock_wait_s,
+                    )
+                # Re-check after acquiring the inter-process lock.
+                if final.exists():
+                    log.info(
+                        "shard %d: cache populated by peer rank during flock "
+                        "wait; skipping download", shard_id,
+                    )
+                    return
+
+                self._download_shard_inner(shard_id, final, max_attempts)
+
+    def _download_shard_inner(self, shard_id: int, final: Path,
+                              max_attempts: int) -> None:
+        """Actual download, called under both threading and inter-process
+        locks. Extracted so the locking boilerplate stays small."""
+        expected_sha = self.manifest_by_id[shard_id]["sha256"]
+        url = SHARD_URL_TEMPLATE.format(shard_id)
+        tmp = self._tmp_download_path(shard_id)
+
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, max_attempts + 1):
+            if tmp.exists():
+                tmp.unlink()
+            t0 = time.time()
+            try:
+                log.info("downloading shard %d (attempt %d/%d)",
+                         shard_id, attempt, max_attempts)
+                with requests.get(url, stream=True, timeout=120) as r:
+                    r.raise_for_status()
+                    with open(tmp, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=8 * 1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                actual_sha = _sha256_file(tmp)
+                if actual_sha != expected_sha:
+                    tmp.unlink()
+                    raise RuntimeError(
+                        f"checksum mismatch for shard {shard_id}: "
+                        f"expected {expected_sha[:16]}..., "
+                        f"got {actual_sha[:16]}..."
+                    )
+                os.replace(tmp, final)
+                dt = time.time() - t0
+                size_gb = final.stat().st_size / 1e9
+                log.info("downloaded shard %d (%.2f GB in %.1fs)",
+                         shard_id, size_gb, dt)
+                return
+            except Exception as e:
+                last_exc = e
                 if tmp.exists():
                     tmp.unlink()
-                t0 = time.time()
-                try:
-                    log.info("downloading shard %d (attempt %d/%d)",
-                             shard_id, attempt, max_attempts)
-                    with requests.get(url, stream=True, timeout=120) as r:
-                        r.raise_for_status()
-                        with open(tmp, "wb") as f:
-                            for chunk in r.iter_content(chunk_size=8 * 1024 * 1024):
-                                if chunk:
-                                    f.write(chunk)
-                    actual_sha = _sha256_file(tmp)
-                    if actual_sha != expected_sha:
-                        tmp.unlink()
-                        raise RuntimeError(
-                            f"checksum mismatch for shard {shard_id}: "
-                            f"expected {expected_sha[:16]}..., "
-                            f"got {actual_sha[:16]}..."
-                        )
-                    os.replace(tmp, final)
-                    dt = time.time() - t0
-                    size_gb = final.stat().st_size / 1e9
-                    log.info("downloaded shard %d (%.2f GB in %.1fs)",
-                             shard_id, size_gb, dt)
-                    return
-                except Exception as e:
-                    last_exc = e
-                    if tmp.exists():
-                        tmp.unlink()
-                    if not _is_transient_http_error(e) or attempt == max_attempts:
-                        raise
-                    delay = _retry_delay(attempt)
-                    log.warning(
-                        "shard %d attempt %d/%d failed (%r); retrying in %.0fs",
-                        shard_id, attempt, max_attempts, e, delay,
-                    )
-                    time.sleep(delay)
-            raise RuntimeError("unreachable") from last_exc  # pragma: no cover
+                if not _is_transient_http_error(e) or attempt == max_attempts:
+                    raise
+                delay = _retry_delay(attempt)
+                log.warning(
+                    "shard %d attempt %d/%d failed (%r); retrying in %.0fs",
+                    shard_id, attempt, max_attempts, e, delay,
+                )
+                time.sleep(delay)
+        raise RuntimeError("unreachable") from last_exc  # pragma: no cover
 
     # ---- active-shard materialization -----------------------------------
 

@@ -105,6 +105,8 @@ DEFAULTS = {
     # checkpointing
     "full_ckpt_every_steps": 3_000,
     "submission_ckpt_every_steps": 3_000,
+    "full_ckpt_every_tokens": 0,        # 0 = use step-based cadence
+    "submission_ckpt_every_tokens": 0,  # 0 = use step-based cadence
     "keep_last_n_full": 3,
     # data
     "n_concurrent_shards": 4,
@@ -266,6 +268,26 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
 # ==========================================================================
 # LR schedule — cosine with linear warmup, floor at min_lr
 # ==========================================================================
+
+def cadence_fires(tokens_consumed: int, prev_tokens_consumed: int,
+                  tokens_cadence: int, step: int, step_cadence: int) -> bool:
+    """Return True iff a periodic save should fire this optimizer step.
+
+    Token cadence wins when set (>0): fires iff tokens_consumed crosses a
+    multiple of tokens_cadence during this step — i.e.,
+    `tokens_consumed // tc` differs from `prev_tokens_consumed // tc`.
+    The crossing detection is robust to arbitrary step sizes; it fires
+    exactly once per bucket regardless of world_size or micro_batch.
+
+    Step cadence fallback (tokens_cadence == 0): fires at
+    `step % step_cadence == 0`, the legacy behavior.
+
+    Pure function, no side effects."""
+    if tokens_cadence > 0:
+        return (tokens_consumed // tokens_cadence
+                > prev_tokens_consumed // tokens_cadence)
+    return step % step_cadence == 0
+
 
 def lr_at_tokens(tokens_consumed: int, peak_lr: float, min_lr: float,
                  warmup_tokens: int, total_tokens: int) -> float:
@@ -565,12 +587,25 @@ def train(args):
             win_loss_sum = 0.0
             win_count = 0
 
+        # Cadence decisions. Token-based flags (if >0) take precedence over
+        # step-based; crossing a multiple of the token cadence during this
+        # optimizer step fires the save. See cadence_fires() for details.
+        prev_tokens = tokens_consumed - global_tokens_per_step
+        fire_full_ckpt = cadence_fires(
+            tokens_consumed, prev_tokens,
+            args.full_ckpt_every_tokens, step, args.full_ckpt_every_steps,
+        )
+        fire_submission = cadence_fires(
+            tokens_consumed, prev_tokens,
+            args.submission_ckpt_every_tokens, step, args.submission_ckpt_every_steps,
+        )
+
         # Full checkpoint (resume-shaped).
-        if step % args.full_ckpt_every_steps == 0:
+        if fire_full_ckpt:
             _save_full_ckpt(reason="cadence")
 
         # Submission checkpoint (bf16 weights only).
-        if step % args.submission_ckpt_every_steps == 0:
+        if fire_submission:
             _save_sub_ckpt()
 
         if args.stop_at_step and step >= args.stop_at_step:
@@ -582,13 +617,14 @@ def train(args):
             break
 
     # Final checkpoints on exit. Each cadence handled independently so that
-    # stopping at a step that happens to coincide with one cadence (say, full)
-    # but not the other (submission) still produces both artifacts. The
-    # cadence-writes above already fired at exact boundaries; here we only
-    # save what hasn't been written yet.
+    # stopping at a step that happens to coincide with one cadence (say,
+    # full) but not the other (submission) still produces both artifacts.
+    # Uses the fire_* booleans from the last in-loop iteration so the logic
+    # works identically for step-based and token-based cadences: if the
+    # last iteration already fired a save, skip it here.
     if step > start_step:
-        need_full = step % args.full_ckpt_every_steps != 0
-        need_sub = step % args.submission_ckpt_every_steps != 0
+        need_full = not fire_full_ckpt
+        need_sub = not fire_submission
         if need_full:
             _save_full_ckpt(reason="final-on-exit")
         if need_sub:
@@ -651,6 +687,22 @@ def main():
                    default=DEFAULTS["full_ckpt_every_steps"])
     p.add_argument("--submission-ckpt-every-steps", "--submission-every",
                    type=int, default=DEFAULTS["submission_ckpt_every_steps"])
+    # Token-based cadences. When >0, take precedence over the step-based
+    # flags above: the save fires when tokens_consumed crosses a multiple
+    # of the cadence during an optimizer step. World-size-invariant —
+    # 2B tokens is 2B tokens whether you're on 2 ranks or 8. Recommended
+    # for the main run because step-based cadences on 8xB200 cover 4x more
+    # training per ckpt than on 2xB200.
+    p.add_argument("--full-ckpt-every-tokens", type=int,
+                   default=DEFAULTS["full_ckpt_every_tokens"],
+                   help="If >0, fire full ckpt when tokens_consumed crosses "
+                        "a multiple of this value. Overrides --checkpoint-every.")
+    p.add_argument("--submission-ckpt-every-tokens", "--submission-every-tokens",
+                   type=int,
+                   default=DEFAULTS["submission_ckpt_every_tokens"],
+                   help="If >0, fire submission ckpt when tokens_consumed "
+                        "crosses a multiple of this value. Overrides "
+                        "--submission-every.")
     p.add_argument("--keep-last-n-full", type=int,
                    default=DEFAULTS["keep_last_n_full"])
     # Original smoke_ddp alias — sets both full and submission cadence at once.

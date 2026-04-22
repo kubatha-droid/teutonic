@@ -394,9 +394,14 @@ def train(args):
     # reconstruct from step × tokens_per_step and warn loudly, because the
     # reconstruction is only accurate if the resumed run uses the same
     # world_size/mb/ga/seq_len as the saving run.
-    start_step, start_tokens = load_latest_checkpoint(
+    start_step, start_tokens, start_base_seed = load_latest_checkpoint(
         out_dir, model, optimizer, loader, rank, world_size, device,
+        base_seed_fallback=args.seed,
     )
+    # base_seed is persisted so future resumes can synthesize RNG for new
+    # ranks on a world-size-up change. If legacy ckpt lacks it, fall back
+    # to current CLI --seed (with a warn logged by load_latest_checkpoint).
+    base_seed = start_base_seed if start_base_seed is not None else int(args.seed)
 
     # ---- Compile warmup (CUDA only, fresh runs) ----------------------
     if args.use_compile and device.type == "cuda" and start_step == 0:
@@ -456,12 +461,16 @@ def train(args):
                   f"(total_tokens={args.total_tokens:,}, "
                   f"progress={tokens_consumed/args.total_tokens:.3%})")
 
-    # Warmup in tokens (derived from --warmup-steps at current world_size).
-    # This value is only consulted while tokens_consumed < warmup_tokens;
-    # every realistic world-size-change resume will be well past warmup by
-    # then, so the derivation inconsistency across world sizes doesn't affect
-    # any active cosine-region calculation.
-    warmup_tokens = args.warmup_steps * global_tokens_per_step
+    # Warmup in tokens. Prefer explicit --warmup-tokens (world-size-invariant);
+    # fall back to legacy --warmup-steps × current global_tokens_per_step.
+    # The derived form binds only the warmup region (first ~196M tokens at
+    # 2xB200 / ~786M at 8xB200 for --warmup-steps 1500); any realistic
+    # world-size-change resume happens well past warmup, so the cosine-region
+    # LR curve is unaffected.
+    if args.warmup_tokens is not None:
+        warmup_tokens = int(args.warmup_tokens)
+    else:
+        warmup_tokens = args.warmup_steps * global_tokens_per_step
 
     def _save_full_ckpt(reason: str) -> None:
         log(rank, f"saving full checkpoint at step {step} "
@@ -469,6 +478,7 @@ def train(args):
         save_checkpoint(out_dir, step, model, optimizer,
                         scheduler_state=step, loader=loader,
                         tokens_consumed=tokens_consumed,
+                        base_seed=base_seed,
                         rank=rank, world_size=world_size)
         cleanup_old_full_checkpoints(out_dir, keep=args.keep_last_n_full, rank=rank)
 
@@ -619,6 +629,14 @@ def main():
     p.add_argument("--stop-at-step", type=int, default=0,
                    help="Early stop (for smoke-test phase 1). 0 = disabled")
     p.add_argument("--warmup-steps", type=int, default=DEFAULTS["warmup_steps"])
+    # Token-based warmup: world-size-invariant. Takes precedence over
+    # --warmup-steps when both are given. On a clean resume with a target
+    # world_size different from the saving world_size, prefer this so the
+    # warmup region in tokens doesn't silently re-scale.
+    p.add_argument("--warmup-tokens", type=int, default=None,
+                   help="Warmup duration in tokens. If given, overrides "
+                        "--warmup-steps. Preferred for world-size-invariant "
+                        "resume.")
 
     # Optim — accept both --accum (original) and --grad-accum (preflight doc)
     p.add_argument("--peak-lr", type=float, default=DEFAULTS["peak_lr"])

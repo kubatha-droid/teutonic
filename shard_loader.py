@@ -77,6 +77,26 @@ def _shard_id_from_key(key: str) -> int:
     return int(stem.split("_")[1])
 
 
+def derive_rank_positions(global_seq_idx: int, rank: int,
+                          world_size: int, count: int) -> list[int]:
+    """Given a global sequence cursor and (rank, world_size), return the
+    `count` absolute positions this rank would consume next.
+
+    Formula: rank r's k-th position = global_seq_idx + rank + k*world_size.
+    Stride is world_size, so ranks interleave disjointly across a shard's
+    seq_perm. Primitive for dataloader-position reinterpretation at
+    world-size-change resume: the checkpoint records a single global_seq_idx
+    per active shard; each new rank derives its own positions at load time.
+    """
+    if world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if rank < 0 or rank >= world_size:
+        raise ValueError(f"rank {rank} out of range [0, {world_size})")
+    if count < 0:
+        raise ValueError(f"count must be >= 0, got {count}")
+    return [global_seq_idx + rank + i * world_size for i in range(count)]
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     """Write text via tmp + os.replace (atomic on same filesystem)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -595,17 +615,23 @@ class InterleavedShardLoader:
     # ---- checkpoint state ------------------------------------------------
 
     def get_state(self) -> dict:
+        """Primary per-shard cursor is `global_seq_idx` (= position_in_perm *
+        world_size_at_save). Per-rank positions are derived at load time from
+        global_seq_idx + current world_size, so no per-rank state is saved —
+        that's what makes world-size-change resume well-defined.
+        """
         return {
             "next_playlist_idx": self.next_playlist_idx,
             "next_spare_idx": self.next_spare_idx,
             "total_sequences_yielded": self.total_sequences_yielded,
             "rr_cursor": self.rr_cursor,
+            "world_size_at_save": self.world_size,
             "active_shards": [
                 {
                     "shard_id": s.shard_id,
                     "playlist_idx": s.playlist_idx,
                     "visit_number": s.visit_number,
-                    "position_in_perm": s.position_in_perm,
+                    "global_seq_idx": s.position_in_perm * self.world_size,
                 }
                 for s in self.active_shards
             ],
@@ -613,11 +639,25 @@ class InterleavedShardLoader:
 
     def restore_state(self, state: dict) -> None:
         """Replace current active pool with the one described by state.
-        seq_perm is regenerated deterministically (not stored)."""
+        seq_perm is regenerated deterministically (not stored).
+
+        Accepts two on-disk formats:
+          - new: active_shards entries carry `global_seq_idx` (+ top-level
+            `world_size_at_save`). Per-rank position_in_perm is derived at
+            load time as `global_seq_idx // current_world_size`.
+          - legacy: active_shards entries carry `position_in_perm` directly.
+            Reinterpreted via `global_seq_idx = position_in_perm * saved_ws`
+            (saved_ws inferred from state if present, else self.world_size).
+
+        On world-size change, rounding divides up to `current_world_size - 1`
+        sequences per active shard at the boundary (re-read or skipped).
+        Primer accepts this as noise on 50B-scale runs.
+        """
         self.next_playlist_idx = int(state["next_playlist_idx"])
         self.next_spare_idx = int(state["next_spare_idx"])
         self.total_sequences_yielded = int(state["total_sequences_yielded"])
         self.rr_cursor = int(state.get("rr_cursor", 0))
+        saved_world_size = int(state.get("world_size_at_save", self.world_size))
         # Close current mmaps.
         for s in self.active_shards:
             del s.mmap
@@ -629,7 +669,14 @@ class InterleavedShardLoader:
                 int(entry["playlist_idx"]),
                 int(entry.get("visit_number", 0)),
             )
-            shard.position_in_perm = int(entry["position_in_perm"])
+            # Primary path: global_seq_idx present (new format).
+            if "global_seq_idx" in entry:
+                global_seq_idx = int(entry["global_seq_idx"])
+            else:
+                # Legacy fallback: recompute from position_in_perm.
+                global_seq_idx = int(entry["position_in_perm"]) * saved_world_size
+            # Derive this rank's position_in_perm at current world_size.
+            shard.position_in_perm = global_seq_idx // self.world_size
             self.active_shards.append(shard)
 
     # ---- prefetch worker -------------------------------------------------

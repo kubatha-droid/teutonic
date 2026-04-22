@@ -110,13 +110,19 @@ def save_checkpoint(
     rank: int,
     world_size: int,
     tokens_consumed: Optional[int] = None,
+    base_seed: Optional[int] = None,
 ) -> None:
     """Save full checkpoint. All ranks gather RNG; rank 0 writes.
 
     tokens_consumed is the cumulative token count at this checkpoint, used
-    by the tokens-driven cosine schedule. None is accepted for backward
-    compatibility with callers that don't track it yet; the loader will
-    then reconstruct from step count with a warning at resume time.
+    by the tokens-driven cosine schedule.
+
+    base_seed is the master seed (CLI --seed). Persisted so a world-size-up
+    resume can deterministically synthesize per-rank RNG states for ranks
+    that weren't present in the saved checkpoint (see synthesize_rank_rng).
+
+    Either kwarg may be None for backward compat with older callers; the
+    loader will fill in from runtime args with a warn at resume time.
 
     Layout:
       {out_dir}/step_NNNNNNN.tmp/       during write
@@ -156,6 +162,7 @@ def save_checkpoint(
             ckpt = {
                 "step": step,
                 "tokens_consumed": tokens_consumed,
+                "base_seed": base_seed,
                 "model": raw.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler_step": scheduler_state,
@@ -185,15 +192,25 @@ def load_latest_checkpoint(
     rank: int,
     world_size: int,
     device: torch.device,
-) -> tuple[int, Optional[int]]:
-    """Restore latest checkpoint, returning (step, tokens_consumed).
+    base_seed_fallback: Optional[int] = None,
+) -> tuple[int, Optional[int], Optional[int]]:
+    """Restore latest checkpoint, returning (step, tokens_consumed, base_seed).
 
-    tokens_consumed is None when the on-disk checkpoint predates that field
-    (legacy format). Callers should reconstruct from step × tokens_per_step
-    and emit a visible warning in that case — the reconstruction is only
-    accurate if the resuming config matches the saving config.
+    tokens_consumed and base_seed are None if the on-disk checkpoint predates
+    their addition. Callers with fallbacks (args.seed for base_seed, step ×
+    tokens_per_step for tokens_consumed) should fill in on None.
 
-    Returns (0, None) when no checkpoint exists.
+    base_seed_fallback is used when the ckpt lacks base_seed AND the caller
+    needs a value for world-size-up RNG synthesis on the SAME load call
+    (e.g., a 2→8 resume from a legacy ckpt). If None and world-size-up
+    synthesis is needed, the load will fail loudly rather than quietly pick
+    a wrong seed.
+
+    world_size mismatch (saved != current) is allowed: scale-up synthesizes
+    RNG states for new ranks via synthesize_rank_rng; scale-down discards
+    saved ranks beyond the new world_size.
+
+    Returns (0, None, None) when no checkpoint exists.
 
     Rank 0 determines which checkpoint to load (from latest.json, falling
     back to scanning step_NNNNNNN/ dirs), then broadcasts the path. All
@@ -239,7 +256,7 @@ def load_latest_checkpoint(
         ckpt_path_str = str(ckpt_path) if ckpt_path is not None else ""
 
     if not ckpt_path_str:
-        return 0, None
+        return 0, None, None
 
     ckpt = torch.load(
         ckpt_path_str,
@@ -247,17 +264,35 @@ def load_latest_checkpoint(
         weights_only=False,
     )
 
-    assert ckpt["world_size"] == world_size, (
-        f"checkpoint was saved with world_size={ckpt['world_size']}, "
-        f"current world_size={world_size}; DDP does not support rescale"
-    )
+    saved_world_size = int(ckpt["world_size"])
+    if saved_world_size != world_size:
+        _log(rank,
+             f"WARN: world_size change on resume: saved={saved_world_size} "
+             f"current={world_size}. Per-rank RNG for new ranks will be "
+             f"synthesized from base_seed; dataloader positions redistributed "
+             f"from global_seq_idx.")
 
     raw = unwrap_model(model)
     raw.load_state_dict(ckpt["model"])
 
     optimizer.load_state_dict(ckpt["optimizer"])
 
-    rng = ckpt["all_rng"][rank]
+    # Base seed: read from ckpt; fall back to caller-provided.
+    base_seed_raw = ckpt.get("base_seed")
+    if base_seed_raw is None:
+        base_seed_raw = base_seed_fallback
+        if base_seed_raw is None and world_size > saved_world_size:
+            raise RuntimeError(
+                "world-size-up resume requires base_seed, but the checkpoint "
+                "predates that field and no base_seed_fallback was provided. "
+                "Pass base_seed_fallback=args.seed to load_latest_checkpoint."
+            )
+    base_seed = int(base_seed_raw) if base_seed_raw is not None else None
+
+    # Rank-keyed RNG restore: if this rank is present in saved state, restore
+    # bit-identically; otherwise (scale-up) synthesize deterministically from
+    # base_seed. Scale-down: saved ranks >= current world_size are ignored.
+    rng = _restore_rank_rng(ckpt["all_rng"], rank, base_seed)
     torch.set_rng_state(rng["cpu"].cpu() if hasattr(rng["cpu"], "cpu") else rng["cpu"])
     if torch.cuda.is_available() and rng.get("cuda") is not None:
         cuda_state = rng["cuda"]
@@ -273,8 +308,58 @@ def load_latest_checkpoint(
     tokens_consumed = int(tokens_raw) if tokens_raw is not None else None
 
     _log(rank, f"resumed from step {ckpt['step']} "
-               f"(tokens_consumed={tokens_consumed if tokens_consumed is not None else 'LEGACY'})")
-    return int(ckpt["step"]), tokens_consumed
+               f"(tokens_consumed={tokens_consumed if tokens_consumed is not None else 'LEGACY'}, "
+               f"base_seed={base_seed if base_seed is not None else 'LEGACY'}, "
+               f"saved_ws={saved_world_size}, current_ws={world_size})")
+    return int(ckpt["step"]), tokens_consumed, base_seed
+
+
+# --------------------------------------------------------------------------
+# Per-rank RNG synthesis + rank-keyed restore (for world-size-change resume)
+# --------------------------------------------------------------------------
+
+_GOLDEN = 0x9E3779B9  # 32-bit golden-ratio constant; decorrelates small ranks
+
+
+def synthesize_rank_rng(base_seed: int, rank: int) -> dict:
+    """Deterministic per-rank RNG state for a rank not present in a saved
+    checkpoint (world-size-up resume).
+
+    Derivation: `mixed = base_seed XOR (rank * 0x9E3779B9)` — golden-ratio
+    XOR spreads small ranks more uniformly than plain `base_seed + rank`,
+    which would give highly correlated states at low ranks.
+
+    Returns the `{cpu, cuda, numpy}` dict shape that save_checkpoint gathers
+    per rank. cuda is None — the caller reseeds cuda at device-init time
+    via `torch.cuda.manual_seed(mixed)` once the rank knows its device.
+    """
+    mixed = (int(base_seed) ^ (int(rank) * _GOLDEN)) & 0x7FFF_FFFF_FFFF_FFFF
+    gen = torch.Generator()
+    gen.manual_seed(mixed)
+    cpu_state = gen.get_state()
+    np_rng = np.random.RandomState(mixed & 0xFFFF_FFFF)
+    return {
+        "cpu": cpu_state,
+        "cuda": None,
+        "numpy": list(np_rng.get_state()),
+    }
+
+
+def _restore_rank_rng(all_rng_list: list,
+                      rank: int,
+                      base_seed: Optional[int]) -> dict:
+    """Rank-keyed RNG lookup. If `rank` is within the saved range, return
+    saved state bit-identically. Otherwise synthesize deterministically
+    from base_seed (requires base_seed be non-None)."""
+    if rank < len(all_rng_list) and all_rng_list[rank] is not None:
+        return all_rng_list[rank]
+    if base_seed is None:
+        raise RuntimeError(
+            f"rank {rank} >= saved world_size ({len(all_rng_list)}) and "
+            f"base_seed is None — cannot synthesize RNG state. Pass "
+            f"base_seed_fallback on load, or save checkpoints with base_seed."
+        )
+    return synthesize_rank_rng(base_seed, rank)
 
 
 def cleanup_old_full_checkpoints(

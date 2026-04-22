@@ -140,7 +140,7 @@ def test_save_load_roundtrip_preserves_model_optimizer_loader_step(tmp_path):
     opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-4, betas=(0.9, 0.95))
     loader2 = _FakeLoader()
 
-    step, tokens = load_latest_checkpoint(
+    step, tokens, _ = load_latest_checkpoint(
         tmp_path, model2, opt2, loader2,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -164,7 +164,7 @@ def test_save_load_roundtrip_preserves_model_optimizer_loader_step(tmp_path):
 def test_load_returns_zero_when_no_checkpoints(tmp_path):
     model, opt = _make_model_and_opt()
     loader = _FakeLoader()
-    step, tokens = load_latest_checkpoint(
+    step, tokens, _ = load_latest_checkpoint(
         tmp_path, model, opt, loader,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -200,7 +200,7 @@ def test_load_recovers_from_corrupt_latest_json(tmp_path):
     # Corrupt latest.json.
     (tmp_path / "latest.json").write_text("{not valid json")
 
-    step, _ = load_latest_checkpoint(
+    step, _, _ = load_latest_checkpoint(
         tmp_path, model, opt, loader,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -218,7 +218,7 @@ def test_load_removes_orphan_tmp_dirs(tmp_path):
     # Break latest.json so scan path fires (which is the one that cleans tmp).
     (tmp_path / "latest.json").unlink()
 
-    step, _ = load_latest_checkpoint(
+    step, _, _ = load_latest_checkpoint(
         tmp_path, model, opt, loader,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -339,7 +339,7 @@ def test_save_load_preserves_tokens_consumed(tmp_path):
 
     model2, opt2 = _make_model_and_opt()
     loader2 = _FakeLoader()
-    step, tokens = load_latest_checkpoint(
+    step, tokens, _ = load_latest_checkpoint(
         tmp_path, model2, opt2, loader2,
         rank=0, world_size=1, device=torch.device("cpu"),
     )
@@ -367,7 +367,7 @@ def test_legacy_ckpt_returns_none_tokens(tmp_path):
 
     model2, opt2 = _make_model_and_opt()
     loader2 = _FakeLoader()
-    step, tokens = load_latest_checkpoint(
+    step, tokens, _ = load_latest_checkpoint(
         tmp_path, model2, opt2, loader2,
         rank=0, world_size=1, device=torch.device("cpu"),
     )

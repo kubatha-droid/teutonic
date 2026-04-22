@@ -203,3 +203,87 @@ def test_resume_state_fires_at_next_natural_boundary():
     # crossings before hitting 5B (which is still in bucket 2).
     assert len(fires) == 1
     assert 4_000_000_000 <= fires[0] < 4_000_000_000 + step_tokens
+
+
+def test_first_post_resume_step_does_NOT_double_fire():
+    """Explicit anti-regression for the resume edge case flagged during
+    review: the FIRST iteration after resuming must not fire a save
+    just because the last saved ckpt is in the "past" bucket.
+
+    At cadence=500M and start_tokens=3.145B, the saved tokens fell in
+    bucket 6 (3.0B–3.5B). A naive implementation that initialized
+    `prev_tokens=0` on first iteration would see bucket(0)=0 vs
+    bucket(3.146B)=6 and fire erroneously. The correct implementation
+    reconstructs prev_tokens as `tokens_consumed - step_tokens`, so
+    prev=3.145B and current=3.146B are both in bucket 6 → no fire.
+
+    This test simulates the exact first-post-resume iteration with our
+    real numbers and asserts no fire."""
+    cadence = 500_000_000
+    step_tokens = 524_288  # ws=8, matches main run config
+    start_tokens = 3_145_728_000  # step 24000 state
+
+    # Simulate the first iteration of train_v1.py's loop post-resume:
+    #   tokens_consumed = start_tokens (loaded from ckpt)
+    #   ... opt.step ...
+    #   tokens_consumed += step_tokens
+    #   prev_tokens = tokens_consumed - step_tokens     (reconstructed)
+    #   fire = cadence_fires(tokens_consumed, prev_tokens, ...)
+    tokens_consumed = start_tokens + step_tokens
+    prev_tokens = tokens_consumed - step_tokens  # = start_tokens
+
+    assert prev_tokens == start_tokens, "precondition: prev reconstructs to saved state"
+    # bucket(prev)=3_145_728_000 // 500M = 6; bucket(cur)=3_146_252_288 // 500M = 6
+    assert prev_tokens // cadence == 6
+    assert tokens_consumed // cadence == 6
+    fire = cadence_fires(
+        tokens_consumed=tokens_consumed,
+        prev_tokens_consumed=prev_tokens,
+        tokens_cadence=cadence,
+        step=1, step_cadence=99999,
+    )
+    assert not fire, (
+        f"first post-resume step erroneously fires: "
+        f"tokens_consumed={tokens_consumed}, prev={prev_tokens}, cadence={cadence}. "
+        f"The bucket math should reject this (both in bucket "
+        f"{tokens_consumed // cadence})."
+    )
+
+    # And the next fire should land at 3_500_000_000 (bucket 6 → bucket 7),
+    # NOT at 3_145_728_000. Walk forward and verify.
+    step = 1
+    tokens = tokens_consumed
+    prev = prev_tokens
+    while tokens < 3_600_000_000:
+        prev = tokens
+        tokens += step_tokens
+        step += 1
+        if cadence_fires(tokens, prev, cadence, step, 99999):
+            break
+    assert 3_500_000_000 <= tokens < 3_500_000_000 + step_tokens, (
+        f"expected next fire just past 3.5B, got {tokens}"
+    )
+
+
+def test_resume_at_exact_bucket_boundary_no_fire():
+    """Edge case: what if resume state happens to land exactly on a
+    bucket boundary? (Unlikely in practice but want deterministic
+    behavior.) At tokens=4.0B, cadence=500M: bucket is 8. The previous
+    bucket ended at 4.0B - step_tokens, which is bucket 7 (since
+    3_999_475_712 // 500M = 7). So the first post-resume step would
+    advance from bucket 8 to bucket 8 — no fire.
+
+    Wait: if we're resuming at EXACTLY 4.0B, that means some prior
+    iteration already crossed into bucket 8 and fired. The resume
+    should not re-fire."""
+    cadence = 500_000_000
+    step_tokens = 524_288
+    start_tokens = 4_000_000_000  # exactly on boundary
+
+    tokens_consumed = start_tokens + step_tokens
+    prev_tokens = tokens_consumed - step_tokens  # = 4.0B exactly
+    # bucket(4.0B) = 8; bucket(4.0B + step) = 8. Same bucket, no fire.
+    assert prev_tokens // cadence == 8
+    assert tokens_consumed // cadence == 8
+    fire = cadence_fires(tokens_consumed, prev_tokens, cadence, step=1, step_cadence=99999)
+    assert not fire

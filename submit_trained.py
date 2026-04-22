@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import shutil
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,6 +38,36 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "")
 NETUID = int(os.environ.get("TEUTONIC_NETUID", "3"))
 NETWORK = os.environ.get("TEUTONIC_NETWORK", "finney")
 WALLET_NAME = os.environ.get("BT_WALLET_NAME", "subnet3")
+DASHBOARD_URL = os.environ.get(
+    "TEUTONIC_DASHBOARD_URL",
+    "https://s3.hippius.com/teutonic-sn3/dashboard.json",
+)
+SEED_REPO_DEFAULT = "unconst/Teutonic-III"
+
+
+def fetch_dashboard_king() -> dict | None:
+    """Fetch current king info from the dashboard.
+
+    Returns {hf_repo, king_revision, king_hash, reign_number, ...} or None
+    if the dashboard is unreachable or malformed. Hippius S3 is flaky; one
+    retry is enough to absorb most transient failures.
+    """
+    import urllib.request, urllib.error
+    last_exc: Optional[BaseException] = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(DASHBOARD_URL, timeout=15) as r:
+                data = json.loads(r.read())
+            king = data.get("king")
+            if king and king.get("hf_repo"):
+                return king
+            return None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            last_exc = e
+            time.sleep(1)
+    log.warning("dashboard fetch failed after retry: %s: %s",
+                type(last_exc).__name__, last_exc)
+    return None
 
 
 def sha256_safetensors_dir(path: Path) -> str:
@@ -66,11 +98,16 @@ def main() -> int:
                    help="HuggingFace username (repo owner)")
     p.add_argument("--suffix", required=True,
                    help="Repo suffix; final repo = <hf-user>/Teutonic-III-<suffix>")
-    p.add_argument("--seed-repo", default="unconst/Teutonic-III",
-                   help="King/seed repo — used as the source of aux files "
-                        "and the king_hash in the chain payload")
+    p.add_argument("--seed-repo", default=None,
+                   help="Override king repo. Default: auto-detected from "
+                        "dashboard (current chain king). Fallback: "
+                        f"{SEED_REPO_DEFAULT} if dashboard unreachable.")
     p.add_argument("--seed-revision", default=None,
-                   help="Pin seed repo to a specific revision SHA")
+                   help="Pin seed repo to a specific revision SHA. Default: "
+                        "auto-detected from dashboard's current king.")
+    p.add_argument("--skip-dashboard", action="store_true",
+                   help="Don't query dashboard; use --seed-repo literally "
+                        "(or the hard-coded default). Useful for offline tests.")
     p.add_argument("--blocks-until-reveal", type=int, default=3,
                    help="Matches miner.py default")
     p.add_argument("--king-snapshot-dir", default="/tmp/teutonic/submit/king",
@@ -92,6 +129,29 @@ def main() -> int:
     if not sub_path.exists():
         log.error(f"submission file missing: {sub_path}")
         return 1
+
+    # Resolve king: dashboard overrides the --seed-repo default so we always
+    # target the actual current chain king. If user passed --seed-repo
+    # explicitly, respect it (they know what they're doing). If --skip-
+    # dashboard, fall back to the legacy default.
+    dashboard_king: Optional[dict] = None
+    if not args.skip_dashboard and args.seed_repo is None:
+        dashboard_king = fetch_dashboard_king()
+        if dashboard_king:
+            args.seed_repo = dashboard_king["hf_repo"]
+            if args.seed_revision is None:
+                args.seed_revision = dashboard_king.get("king_revision")
+            log.info("dashboard: current king = %s@%s (reign #%s, "
+                     "crowned %s, king_hash=%s)",
+                     args.seed_repo,
+                     (args.seed_revision or "HEAD")[:12],
+                     dashboard_king.get("reign_number"),
+                     dashboard_king.get("crowned_at", "?"),
+                     (dashboard_king.get("king_hash") or "?")[:16])
+    if args.seed_repo is None:
+        args.seed_repo = SEED_REPO_DEFAULT
+        log.warning("falling back to seed repo default %s (dashboard not "
+                    "consulted or returned no king)", SEED_REPO_DEFAULT)
 
     challenger_repo = f"{args.hf_user}/Teutonic-III-{args.suffix}"
 
@@ -165,6 +225,20 @@ def main() -> int:
     log.info("king SHA256 (full):   %s", king_hash)
     log.info("king SHA256 (prefix): %s", king_hash[:16])
 
+    # If dashboard gave us a king_hash, verify ours matches. A mismatch means
+    # the dashboard view and what we actually fetched from HF have diverged —
+    # most likely the repo was updated between dashboard read and our fetch,
+    # or the dashboard is stale. Either way, submitting against a hash the
+    # validator doesn't recognize will get rejected.
+    if dashboard_king and dashboard_king.get("king_hash"):
+        if king_hash != dashboard_king["king_hash"]:
+            log.error("king hash MISMATCH: computed %s vs dashboard %s",
+                      king_hash[:16], dashboard_king["king_hash"][:16])
+            log.error("king repo may have moved; aborting to avoid a "
+                      "chain submission against a stale king reference")
+            return 1
+        log.info("king hash matches dashboard: %s", king_hash[:16])
+
     # ---- stage 2: build challenger staging dir --------------------------
     stage = Path(args.stage_dir)
     if stage.exists():
@@ -182,6 +256,30 @@ def main() -> int:
         if not (stage / required).exists():
             log.error(f"staging is missing required file: {required}")
             return 1
+
+    # Normalize tied-embedding layout. HF's save_pretrained omits lm_head.weight
+    # when config.tie_word_embeddings is true (it's aliased to embed_tokens),
+    # so king's safetensors has 311 tensors. Our save_submission_checkpoint
+    # materializes the full state_dict including the duplicate lm_head. If we
+    # ship both, the HF repo carries ~1.2 GB of redundant data per submission
+    # and the challenger tensor set differs from king's — validator tolerant
+    # loaders still work, but strict ones might not. Strip the duplicate here
+    # to exactly match king's layout.
+    with open(stage / "config.json") as f:
+        stage_cfg = json.load(f)
+    if stage_cfg.get("tie_word_embeddings"):
+        from safetensors.torch import load_file as _load, save_file as _save
+        sd = _load(str(dst), device="cpu")
+        dropped = [k for k in ("lm_head.weight",) if k in sd]
+        if dropped:
+            for k in dropped:
+                del sd[k]
+            tmp = dst.with_suffix(".safetensors.tmp")
+            _save(sd, str(tmp))
+            os.replace(tmp, dst)
+            log.info("tied embeddings: dropped %s from challenger "
+                     "(matches king layout). New size: %s",
+                     ", ".join(dropped), human_gb(dst.stat().st_size))
 
     challenger_hash = sha256_safetensors_dir(stage)
     log.info("challenger SHA256: %s", challenger_hash)

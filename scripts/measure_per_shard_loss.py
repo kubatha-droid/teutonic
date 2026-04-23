@@ -52,6 +52,8 @@ N_SEQ_PER_SHARD = 5000
 SEQ_LEN = 2048
 MASTER_SEED = 42
 TOTAL_SHARDS = 1992
+BOS_ID = 2  # Gemma <bos>. Pretrained base Gemma4 requires BOS conditioning;
+            # omitting it adds ~1 nat to E4B's loss. King (finetuned) is BOS-insensitive.
 
 CACHE_DIR = "/root/teutonic/shards/shard_cache"
 KING_LOCAL_DIR = "/root/teutonic/king_snapshot_for_matrix"
@@ -247,12 +249,16 @@ def compute_shard_loss(
     i = 0
     while i < n:
         try:
-            batch = sequences[i:i + bs].to(device, non_blocking=True)
+            raw = sequences[i:i + bs].to(device, non_blocking=True)
+            bos = torch.full(
+                (raw.size(0), 1), BOS_ID, dtype=raw.dtype, device=device
+            )
+            input_ids = torch.cat([bos, raw[:, :-1]], dim=1)     # [B, 2048]
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                logits = forward_logits(model, batch)
+                logits = forward_logits(model, input_ids)
             V = logits.size(-1)
-            shift_logits = logits[:, :-1, :].float()
-            shift_labels = batch[:, 1:]
+            shift_logits = logits[:, :-1, :].float()              # [B, 2047, V]
+            shift_labels = raw[:, :-1]                            # [B, 2047]
             per_tok = F.cross_entropy(
                 shift_logits.reshape(-1, V),
                 shift_labels.reshape(-1),
@@ -265,7 +271,7 @@ def compute_shard_loss(
             if bs <= oom_min_bs:
                 raise
             bs = max(bs // 2, oom_min_bs)
-            log(f"OOM at batch={batch.size(0)}, shrinking to bs={bs}")
+            log(f"OOM at batch={raw.size(0)}, shrinking to bs={bs}")
     return float(torch.cat(per_seq_losses).mean().item()), bs
 
 
@@ -473,6 +479,8 @@ def main() -> None:
                 "sequences_per_shard": N_SEQ_PER_SHARD,
                 "seq_len": SEQ_LEN,
                 "seed": MASTER_SEED,
+                "bos_prepend": True,
+                "bos_id": BOS_ID,
                 "king_repo": king["hf_repo"],
                 "king_revision": king["king_revision"],
                 "king_hash": king["king_hash"],

@@ -1,55 +1,61 @@
 """
 Production training entry point for Teutonic Subnet 3 (Teutonic-VIII).
 
+Pure-CE full-FT pretraining of a Qwen3 8B king. Distillation paths were
+stripped in step 14b; if you need teacher distillation again, restore the
+backup branch (backup/main-run-prereqs-pre-viii-cleanup-*).
+
 Pipeline:
-  Playlist (seed=42, target=150B tokens, excluded eval shards)
+  Playlist (seed=42, target=50B tokens, excluded eval shards)
   -> InterleavedShardLoader (4 concurrent shards, rank-aware stride)
-  -> Gemma4ForCausalLM ~3.3B (seed: unconst/Teutonic-III, sdpa + bf16)
-  -> DDP
-  -> AdamW(betas=0.9/0.95, wd=0.1) with cosine(peak=6e-5, min=6e-6, warmup=1500)
-  -> submission checkpoint every 3B tokens (full checkpoint same cadence,
-     rolling-3 retention for full / permanent retention for submissions)
-  -> local probe_check gate on every submission
+  -> Qwen3ForCausalLM ~8B (seed: unconst/Teutonic-VIII, FA2 + bf16)
+  -> DDP (auto-FSDP fallback decided at startup; see Step 15 config)
+  -> AdamW(betas=0.9/0.95, wd=0.1, fused=False) with WSD schedule
+     (warmup 500M / stable / cooldown 2B over total 50B tokens)
+  -> Token-indexed cadence: full ckpt every 250M tokens,
+     submission ckpt every 500M tokens; world-size-invariant
+  -> Local probe_check gate on every submission
 
-Launch:
-  # 2x B200 preflight smoke (Phase 1, ~250M tokens)
-  torchrun --nproc_per_node=2 train_v1.py --phase fresh \\
-      --out-dir ~/teutonic/smoke_2xb200 \\
-      --total-steps 3800 --warmup-steps 150 --stop-at-step 1900 \\
-      --micro-batch 8 --grad-accum 4 \\
-      --peak-lr 6e-5 --min-lr 6e-6 \\
-      --checkpoint-every 1000 --submission-every 1000
-
-  # Resume after preemption
-  torchrun --nproc_per_node=2 train_v1.py --phase resume \\
-      --out-dir ~/teutonic/smoke_2xb200
-
-  # Production fresh run (8x B200) — adapt --nproc_per_node and horizon
-  torchrun --nproc_per_node=8 train_v1.py \\
-      --phase fresh --out-dir ~/teutonic/main_run_v1
-
-  # CPU sanity (single-process, no torchrun)
-  python train_v1.py --phase fresh --device cpu \\
-      --out-dir /tmp/sanity --total-steps 10 --micro-batch 2 --grad-accum 1 \\
-      --warmup-steps 2 --ckpt-every 5 --attn-impl sdpa
-
-Defaults (Teutonic-III era):
-- king_dir:     unconst/Teutonic-III
-- attn_impl:    sdpa (eval-server's known-good path for Gemma4)
-- Liger:        OFF (Gemma4 kernels unverified)
-- torch.compile: OFF by default; distill-v1 runs turn it ON via --use-compile
-  (the primer's hyperparameter table commits to compile ON for the student)
+Defaults (Teutonic-VIII era, verified on B200):
+- king_dir:      unconst/Teutonic-VIII
+- attn_impl:     flash_attention_2 (Qwen3 head_dim=128 sweet spot)
+- Liger:         ON (apply_liger_kernel_to_qwen3, liger-kernel >= 0.7.0)
+- torch.compile: ON (default mode; max-autotune intentionally NOT used)
+- AdamW fused:   False — MANDATORY for bf16 + tied embeddings.
+                 Fused kernel applies updates to tied tensors twice with
+                 mismatched momentum state, corrupting weights. ~2-4%
+                 wall-clock penalty accepted.
 
 Design invariants:
-- Wrap order is Liger -> DDP -> torch.compile (checkpoint.unwrap_model
-  asserts this). Distill-v1 keeps Liger OFF and compile ON — DDP -> compile.
+- Wrap order: Liger -> DDP -> torch.compile (checkpoint.unwrap_model
+  asserts this). Do not reorder.
 - RNG is gathered across ranks at every full checkpoint and restored
-  per-rank on resume
-- Loss is all-reduced for logging consistency
-- Atomic checkpoint writes via .tmp + rename; latest.json written LAST
-- Every submission is probed locally; verdict recorded in submission_metadata.json
-- Architecture (vocab/hidden/layers/heads/model_type/architectures) is
-  asserted against Teutonic-III canonical values before training starts
+  per-rank on resume.
+- World-size-invariant resume: dataloader cursor (global_seq_idx) +
+  base_seed + warmup-tokens are world-size-independent. A 2x->8x resume
+  picks up the same training trajectory.
+- Loss is all-reduced for logging consistency.
+- Atomic checkpoint writes via .tmp + rename; latest.json written LAST.
+- Every submission is probed locally; verdict in submission_metadata.json.
+- Architecture is asserted via assert_arch_config (qwen3 / gemma3 family
+  invariants) before training starts; full validator-gate-match check
+  layered in Step 14c.
+
+Launch:
+  # 2x B200 preflight smoke (Phase 1, short horizon)
+  torchrun --nproc_per_node=2 train_v1.py --phase fresh \\
+      --out-dir /persistent/teutonic_run/smoke_2xb200 \\
+      --total-steps 3800 --warmup-steps 150 --stop-at-step 1900 \\
+      --micro-batch 2 --grad-accum 8 \\
+      --peak-lr 5e-5 --min-lr 5e-6
+
+  # Production fresh run (8x B200)
+  torchrun --nproc_per_node=8 train_v1.py --phase fresh \\
+      --out-dir /persistent/teutonic_run/main_run
+
+  # Resume (any world size)
+  torchrun --nproc_per_node=N train_v1.py --phase resume \\
+      --out-dir /persistent/teutonic_run/main_run
 """
 
 # Must be set before any torch import for compile to pick it up.
@@ -85,62 +91,31 @@ from checkpoint import (
     save_checkpoint,
     save_submission_checkpoint,
 )
-from distill_v1 import (
-    DetectionMonitor,
-    EmaTracker,
-    KingSabotageSuspected,
-    StepTimer,
-    TeacherMisloaded,
-    build_frozen_king,
-    build_teacher,
-    distill_loss,
-)
-
 torch._dynamo.config.capture_scalar_outputs = True
 
 
-# Gemma 4 tokenizer's BOS token id. MANDATORY prepend for the Hippius v2
-# English-only web-scrape shards — skipping costs teacher ~1 nat of fake
-# loss (confirmed via scripts/bos_probe.py, committed in c9f3c59).
-BOS_ID = 2
+class _StepTimer:
+    """Minimal no-op StepTimer replacement after the distill_v1 strip.
 
+    The training loop uses `with timer.stage("xxx"):` and calls
+    `timer.finish_step()` / `timer.maybe_report()`. This stub keeps the
+    call sites valid without inflicting timing-decomposition overhead;
+    `maybe_report()` always returns None so no report is logged.
+    """
 
-def _apply_bos_prepend(ids: torch.Tensor, device: torch.device
-                       ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build (input_ids, labels) from a raw shard batch under the BOS-prepend
-    convention: input_ids = [BOS, raw[:-1]], labels = raw. Sequence length
-    preserved; the last raw token is dropped from the conditioning prefix
-    (but still predicted by the penultimate position via standard
-    shift-by-one). Matches scripts/bos_probe.py exactly."""
-    bos = torch.full((ids.size(0), 1), BOS_ID, dtype=ids.dtype, device=device)
-    input_ids = torch.cat([bos, ids[:, :-1]], dim=1)
-    labels = ids
-    return input_ids, labels
+    def __init__(self, device, report_every):
+        self._device = device
+        self._report_every = report_every
+        self._n = 0
 
+    def stage(self, _name):
+        return contextlib.nullcontext()
 
-@torch.no_grad()
-def _preflight_nll(module: torch.nn.Module,
-                   input_ids: torch.Tensor,
-                   labels: torch.Tensor,
-                   device: torch.device) -> float:
-    """Run `module` (student or teacher) on a single batch and return the
-    shifted mean NLL. Used for identity-sanity probes before training:
-      - teacher_loss_step0: catches a misloaded teacher
-      - student_loss_step0: catches a king-identity mismatch
-        (primer's seed429 king vs dashboard's conanedoAI — same king_hash
-        claim must agree with measured loss to within noise)."""
-    if device.type == "cuda":
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = module(input_ids=input_ids).logits
-    else:
-        logits = module(input_ids=input_ids).logits
-    shift_logits = logits[:, :-1, :].float()
-    shift_labels = labels[:, :-1]
-    V = shift_logits.size(-1)
-    nll = torch.nn.functional.cross_entropy(
-        shift_logits.reshape(-1, V), shift_labels.reshape(-1)
-    )
-    return float(nll.item())
+    def finish_step(self):
+        self._n += 1
+
+    def maybe_report(self):
+        return None
 
 
 # ==========================================================================
@@ -188,30 +163,12 @@ DEFAULTS = {
     # logging
     "log_every": 10,
     "log_every_timer": 20,
-    # --- distill-v1 specifics ---
-    # LR schedule: "cosine" (legacy) or "wsd" (constant + linear cooldown).
-    # Distill-v1 uses wsd.
-    "schedule": "cosine",
+    # LR schedule
+    "schedule": "wsd",         # "cosine" or "wsd" (warmup-stable-decay)
     "cooldown_tokens": 0,      # only used for schedule="wsd"; 0 => no cooldown
-    # Distillation knobs (only active for --phase fresh-from-king).
-    "distill_alpha": 0.9,
-    "distill_temp": 2.0,
-    "topk_teacher": 64,
-    "king_anchor_beta": 0.05,
-    "king_anchor_temp": 1.0,
-    "logit_softmax_dtype": "fp32",   # "fp32" or "bf16"
-    "kl_normalization": "none",      # "none" or "zscore"
-    "probe_batch_size": 16,          # preflight NLL batch; lower for <192 GB GPUs
-    "ema_decay": 0.9995,
-    "ema_device": "cpu",             # "cpu" (save VRAM) or "cuda" (faster updates)
-    "teacher_tp": 2,
-    "teacher_path": "",              # A4B local snapshot
-    "teacher_fallback_path": "",     # E4B local snapshot (optional)
-    "king_repo": "",                 # e.g. "seed429/Teutonic-III-9"
-    "king_revision": "",             # HF revision sha
-    "bos_prepend": True,
-    # wd default gets rewritten to 0.01 under --phase fresh-from-king in main()
-    # to avoid silent misfire; --weight-decay acts only as an override.
+    # Optional: snapshot_download a specific king revision into king_dir.
+    "king_repo": "",                 # e.g. "unconst/Teutonic-VIII"
+    "king_revision": "",             # HF revision sha (required if king_repo set)
     "weight_decay": 0.1,
 }
 
@@ -376,11 +333,9 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
     model.train()
 
     # Gradient checkpointing (opt-in via --gradient-checkpointing).
-    # Trades ~20-30% compute for ~50% activation memory savings. Required
-    # when teacher+king+student+optimizer peak exceeds B200's 178 GB at
-    # mb=8 (v9 OOM'd by ~8 GB during backward). With --king-anchor-beta 0
-    # the king isn't loaded (saves ~18 GB) and checkpointing becomes
-    # unnecessary at mb=8, so default is OFF.
+    # Trades ~20-30% compute for ~50% activation memory savings. Default OFF
+    # for Qwen3 8B at mb=2 grad_accum=8 on B200 (peak VRAM fits comfortably);
+    # turn on if peak VRAM is constrained on smaller cards.
     if is_cuda and args.gradient_checkpointing:
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False},
@@ -597,195 +552,26 @@ def train(args):
     # to current CLI --seed (with a warn logged by load_latest_checkpoint).
     base_seed = start_base_seed if start_base_seed is not None else int(args.seed)
 
-    # ---- Distill-v1: teacher + frozen king + EMA + detection --------
-    # Distill is signaled by --teacher-path. That flag is mandatory under
-    # --phase fresh-from-king (validated in main), and on --phase resume the
-    # wrapper script is expected to pass the same teacher path. If a plain
-    # --phase fresh or --phase resume is used without teacher, we fall
-    # through to the legacy training path.
-    is_distill = bool(args.teacher_path)
-    teacher = None
-    teacher_tag = ""
-    king_frozen = None
-    ema = None
-    detection = None
-    timer = StepTimer(device, report_every=args.log_every_timer)
+    timer = _StepTimer(device, report_every=args.log_every_timer)
 
-    if is_distill:
-        log(rank, f"distill-v1: loading teacher from {args.teacher_path} "
-                  f"(tp={args.teacher_tp}, fallback={args.teacher_fallback_path or 'none'})")
-        teacher, teacher_tag = build_teacher(
-            primary_path=os.path.expanduser(args.teacher_path),
-            fallback_path=(os.path.expanduser(args.teacher_fallback_path)
-                           if args.teacher_fallback_path else None),
-            tp_degree=args.teacher_tp,
-            world_size=world_size,
-            device=device,
-            dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-        )
-        log(rank, f"distill-v1: teacher loaded, tag={teacher_tag}")
-
-        if args.king_anchor_beta > 0.0:
-            log(rank, f"distill-v1: loading frozen king from {args.king_dir} "
-                      f"for anchor loss (beta={args.king_anchor_beta}, T={args.king_anchor_temp})")
-            king_frozen = build_frozen_king(
-                king_path=os.path.expanduser(args.king_dir),
-                device=device,
-                dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-            )
-
-        ema = EmaTracker(
-            model, decay=args.ema_decay,
-            device=torch.device(args.ema_device),
-        )
-        if start_ema_sd is not None:
-            ema.load_state_dict(start_ema_sd)
-            # FREE the GPU-duplicate EMA: checkpoint.py's torch.load uses
-            # map_location=str(device) which ends up placing even CPU-
-            # originated EMA tensors on the GPU. After ema.load_state_dict
-            # copies values into the CPU shadow, the original GPU duplicates
-            # are still referenced through start_ema_sd. Without this free,
-            # ~13 GB of GPU memory is ghost-held → caused OOM on the
-            # first post-resume backward (observed 2026-04-23 after a
-            # hardware-swap resume).
-            del start_ema_sd
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            log(rank, f"distill-v1: EMA restored from checkpoint "
-                      f"(decay={args.ema_decay}, device={args.ema_device}) "
-                      f"[freed GPU duplicate]")
-        else:
-            log(rank, f"distill-v1: EMA initialized fresh from live weights "
-                      f"(decay={args.ema_decay}, device={args.ema_device})")
-
-        detection = DetectionMonitor(
-            out_dir=out_dir,
-            king_short_rev=(args.king_revision[:12] if args.king_revision
-                            else "unknown"),
-            teacher_tag=teacher_tag,
-        )
-
-    # ---- Preflight sanity checks (distill only) ---------------------
-    # Two forwards on the first batch, both BEFORE compile warmup:
-    #  (1) teacher_loss_step0 — catches a misloaded teacher
-    #      (tag-specific bounds enforced via DetectionMonitor → raises
-    #       TeacherMisloaded on out-of-band).
-    #  (2) student_loss_step0 — catches a king-identity mismatch. The
-    #      dashboard-claimed king_hash equivalence between the primer's
-    #      seed429/Teutonic-III-9 and the current conanedoAI/Teutonic-III-25
-    #      must show up as a measured student NLL near the previous king's
-    #      measured 2.9395. Warn (do NOT auto-abort) if outside ±0.05 —
-    #      the user wants to investigate before aborting, not have the
-    #      run halt autonomously.
-    if is_distill and detection is not None and teacher is not None and start_step == 0:
-        log(rank, "distill-v1: preflight (teacher_bounds="
-                  f"{detection.TEACHER_BOUNDS.get(teacher_tag)} for "
-                  f"tag={teacher_tag})")
-        pre_probe = loader.get_state()
-        # Capture which shards the probe batch is drawn from BEFORE the draw.
-        probe_active_shard_ids = [s.shard_id for s in loader.active_shards]
-        log(rank, f"distill-v1: probe_active_shard_ids={probe_active_shard_ids}")
-        # PROBE BATCH SIZE is decoupled from training args.micro_batch. With
-        # 4 active shards rotating, batches of 16 cover all shards evenly
-        # and give a stable mean; a smaller probe batch (e.g., training
-        # mb=8) would introduce shard-specific variance that triggers
-        # false-positive TeacherMisloaded aborts (observed: mb=8 probe =
-        # 2.673, mb=16 probe = 2.493 on the same [1235, 950, 283, 1118]
-        # shard set). The probe runs under no_grad with no optimizer state
-        # allocated yet, so VRAM cost is bounded and batch-size-invariant.
-        # On 96 GB GPUs (e.g., RTX 6000 Pro Blackwell), the cross_entropy
-        # over [B*T, V=262144] in fp32 needs B*32 GB transient — drop to
-        # B=4 there. Default 16 is sized for B200 (192 GB) and B300 (288 GB).
-        PROBE_BATCH_SIZE = args.probe_batch_size
-        probe_ids = loader.next_batch(PROBE_BATCH_SIZE).to(device, non_blocking=True)
-        probe_input, probe_labels = (_apply_bos_prepend(probe_ids, device)
-                                     if args.bos_prepend
-                                     else (probe_ids, probe_ids))
-        # (1) Teacher identity probe.
-        teacher_loss_step0 = _preflight_nll(
-            teacher, probe_input, probe_labels, device,
-        )
-        log(rank, f"distill-v1: teacher_loss_step0={teacher_loss_step0:.4f} "
-                  f"(tag={teacher_tag})")
-        # (2) Student (king-identity) probe, same batch.
-        student_loss_step0 = _preflight_nll(
-            model, probe_input, probe_labels, device,
-        )
-        log(rank, f"distill-v1: student_loss_step0={student_loss_step0:.4f} "
-                  f"(king={args.king_repo}@{args.king_revision[:12] if args.king_revision else 'HEAD'})")
-        # Warn-only king-identity sanity. Primer's prior king measured 2.9395;
-        # current king claims bit-identical weights. ±0.05 is well inside
-        # measurement noise.
-        KING_EXPECTED_LO, KING_EXPECTED_HI = 2.89, 2.99
-        if not (KING_EXPECTED_LO <= student_loss_step0 <= KING_EXPECTED_HI):
-            log(rank, f"WARNING: student_loss_step0={student_loss_step0:.4f} "
-                      f"outside [{KING_EXPECTED_LO}, {KING_EXPECTED_HI}] — "
-                      f"dashboard's king_hash equivalence claim may be false. "
-                      f"Investigate before submitting (run will continue).")
-        # Persist to a machine-readable report that the operator can inspect.
-        if rank == 0:
-            import time as _time
-            (out_dir / "preflight_report.json").write_text(json.dumps({
-                "timestamp": _time.time(),
-                "king_repo": args.king_repo,
-                "king_revision": args.king_revision,
-                "king_dir": args.king_dir,
-                "teacher_path": args.teacher_path,
-                "teacher_tag": teacher_tag,
-                "teacher_loss_step0": teacher_loss_step0,
-                "student_loss_step0": student_loss_step0,
-                "probe_active_shard_ids": probe_active_shard_ids,
-                "king_expected_range": [KING_EXPECTED_LO, KING_EXPECTED_HI],
-                "teacher_expected_range": list(detection.TEACHER_BOUNDS.get(teacher_tag, [])),
-                "bos_prepend": args.bos_prepend,
-                "micro_batch": args.micro_batch,
-                "probe_batch_size": PROBE_BATCH_SIZE,
-                "seq_len": args.seq_len,
-                "distill_alpha": args.distill_alpha,
-                "distill_temp": args.distill_temp,
-                "topk_teacher": args.topk_teacher,
-                "kl_normalization": args.kl_normalization,
-            }, indent=2))
-        loader.restore_state(pre_probe)
-        # Teacher preflight can raise; student is warn-only.
-        detection.teacher_preflight(teacher_loss_step0)
+    # ---- Preflight sanity checks ----------------------------------
+    # Identity preflight probes were distill-only (teacher_bounds + king-identity
+    # check against the primer's measured 2.9395 NLL). Step 14b stripped them
+    # along with the rest of the distillation surface. Step 14c will add the
+    # validator-gate-match assertion (8 keys against king's actual config) which
+    # is the more important runtime safety check.
 
     # ---- Compile warmup (CUDA only, fresh runs) ----------------------
     if args.use_compile and device.type == "cuda" and start_step == 0:
         log(rank, "compile warmup (first pass ~60-90s)...")
         pre_warmup = loader.get_state()
         optimizer.zero_grad(set_to_none=True)
-        softmax_dtype = (torch.float32 if args.logit_softmax_dtype == "fp32"
-                         else torch.bfloat16)
         for _ in range(args.accum):
             ids = loader.next_batch(args.micro_batch).to(device, non_blocking=True)
-            input_ids, labels = (_apply_bos_prepend(ids, device)
-                                 if args.bos_prepend else (ids, ids))
-            if is_distill:
-                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                    t_logits = teacher(input_ids=input_ids).logits
-                    t_vals, t_idx = t_logits.topk(args.topk_teacher, dim=-1)
-                    del t_logits
-                    k_vals = k_idx = None
-                    if king_frozen is not None:
-                        k_logits = king_frozen(input_ids=input_ids).logits
-                        k_vals, k_idx = k_logits.topk(args.topk_teacher, dim=-1)
-                        del k_logits
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    s_logits = model(input_ids=input_ids).logits
-                loss, _ = distill_loss(
-                    s_logits, labels, t_vals, t_idx,
-                    alpha=args.distill_alpha, T=args.distill_temp,
-                    king_topk_vals=k_vals, king_topk_idx=k_idx,
-                    beta=args.king_anchor_beta, T_king=args.king_anchor_temp,
-                    softmax_dtype=softmax_dtype,
-                    kl_normalization=args.kl_normalization,
-                )
-                (loss / args.accum).backward()
-            else:
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss = model(input_ids, labels=labels).loss / args.accum
-                loss.backward()
+            input_ids, labels = ids, ids
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = model(input_ids, labels=labels).loss / args.accum
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
@@ -794,7 +580,7 @@ def train(args):
 
     # ---- Trajectory log path -----------------------------------------
     traj_path = out_dir / f"trajectory_{args.phase}.jsonl"
-    if rank == 0 and start_step == 0 and args.phase in ("fresh", "fresh-from-king") \
+    if rank == 0 and start_step == 0 and args.phase == "fresh" \
             and traj_path.exists():
         traj_path.unlink()
 
@@ -849,36 +635,23 @@ def train(args):
     def _save_full_ckpt(reason: str) -> None:
         log(rank, f"saving full checkpoint at step {step} "
                   f"(tokens={tokens_consumed:,}, reason={reason})")
-        ema_sd = ema.state_dict() if ema is not None else None
         save_checkpoint(out_dir, step, model, optimizer,
                         scheduler_state=step, loader=loader,
                         tokens_consumed=tokens_consumed,
                         base_seed=base_seed,
-                        rank=rank, world_size=world_size,
-                        ema_state_dict=ema_sd)
+                        rank=rank, world_size=world_size)
         cleanup_old_full_checkpoints(out_dir, keep=args.keep_last_n_full, rank=rank)
 
     def _save_sub_ckpt() -> None:
-        # For distill runs, materialize EMA weights into the submission.
-        # Buffers (LayerNorm running stats) come from the live model.
-        ema_override = None
-        if ema is not None and rank == 0:
-            ema_override = ema.materialize_submission_state_dict(
-                live_model=model, dtype=torch.bfloat16,
-            )
         save_submission_checkpoint(
             out_dir, step, model, rank,
             tokens_trained=tokens_consumed,
             probe_config_from=args.king_dir,
             probe_device=f"cuda:{local_rank}" if device.type == "cuda" else "cpu",
-            ema_state_dict_override=ema_override,
         )
         cleanup_old_submissions(
             out_dir, keep_rolling=args.keep_last_n_submissions, rank=rank,
         )
-
-    softmax_dtype = (torch.float32 if args.logit_softmax_dtype == "fp32"
-                     else torch.bfloat16)
 
     while step < args.train_steps:
         step += 1
@@ -896,7 +669,6 @@ def train(args):
 
         optimizer.zero_grad(set_to_none=True)
         step_loss_sum = 0.0
-        step_parts_accum = {"loss_kl": 0.0, "loss_nll": 0.0, "loss_anchor": 0.0}
 
         for _accum_idx in range(args.accum):
             # DDP no_sync for all but the last microbatch — defers gradient
@@ -914,67 +686,18 @@ def train(args):
                     assert_no_forbidden_tokens(ids, rank, device)
                     first_batch_checked = True
 
-                input_ids, labels = (_apply_bos_prepend(ids, device)
-                                     if args.bos_prepend else (ids, ids))
+                input_ids, labels = ids, ids
 
-                if is_distill:
-                    # Teacher forward (frozen, no_grad, topk).
-                    with timer.stage("teacher_fwd"), torch.no_grad():
-                        if device.type == "cuda":
-                            with torch.autocast("cuda", dtype=torch.bfloat16):
-                                t_logits = teacher(input_ids=input_ids).logits
-                        else:
-                            t_logits = teacher(input_ids=input_ids).logits
-                        t_vals, t_idx = t_logits.topk(args.topk_teacher, dim=-1)
-                        del t_logits
-                        k_vals = k_idx = None
-                        if king_frozen is not None:
-                            if device.type == "cuda":
-                                with torch.autocast("cuda", dtype=torch.bfloat16):
-                                    k_logits = king_frozen(input_ids=input_ids).logits
-                            else:
-                                k_logits = king_frozen(input_ids=input_ids).logits
-                            k_vals, k_idx = k_logits.topk(args.topk_teacher, dim=-1)
-                            del k_logits
-
-                    # Student forward.
-                    with timer.stage("student_fwd"):
-                        if device.type == "cuda":
-                            with torch.autocast("cuda", dtype=torch.bfloat16):
-                                s_logits = model(input_ids=input_ids).logits
-                        else:
-                            s_logits = model(input_ids=input_ids).logits
-
-                    # Loss.
-                    with timer.stage("loss"):
-                        loss, parts = distill_loss(
-                            s_logits, labels, t_vals, t_idx,
-                            alpha=args.distill_alpha, T=args.distill_temp,
-                            king_topk_vals=k_vals, king_topk_idx=k_idx,
-                            beta=args.king_anchor_beta,
-                            T_king=args.king_anchor_temp,
-                            softmax_dtype=softmax_dtype,
-                            kl_normalization=args.kl_normalization,
-                        )
-
-                    with timer.stage("backward"):
-                        (loss / args.accum).backward()
-
-                    step_loss_sum += parts["loss"]
-                    step_parts_accum["loss_kl"] += parts["loss_kl"]
-                    step_parts_accum["loss_nll"] += parts["loss_nll"]
-                    step_parts_accum["loss_anchor"] += parts["loss_anchor"]
-                else:
-                    # Legacy non-distill path.
-                    with timer.stage("student_fwd"):
-                        if device.type == "cuda":
-                            with torch.autocast("cuda", dtype=torch.bfloat16):
-                                loss = model(input_ids, labels=labels).loss / args.accum
-                        else:
+                # Pure-CE forward+backward (distillation paths stripped in 14b).
+                with timer.stage("student_fwd"):
+                    if device.type == "cuda":
+                        with torch.autocast("cuda", dtype=torch.bfloat16):
                             loss = model(input_ids, labels=labels).loss / args.accum
-                    with timer.stage("backward"):
-                        loss.backward()
-                    step_loss_sum += loss.item() * args.accum
+                    else:
+                        loss = model(input_ids, labels=labels).loss / args.accum
+                with timer.stage("backward"):
+                    loss.backward()
+                step_loss_sum += loss.item() * args.accum
 
                 win_tokens += args.micro_batch * args.seq_len
 
@@ -989,10 +712,6 @@ def train(args):
         # microbatch that merely accumulated grads doesn't count; only a
         # completed optimizer update does.
         tokens_consumed += global_tokens_per_step
-
-        if ema is not None:
-            with timer.stage("ema"):
-                ema.update(model)
 
         step_loss = step_loss_sum / args.accum
         win_loss_sum += step_loss
@@ -1013,21 +732,8 @@ def train(args):
                 "tokens": tokens_consumed,
                 "loss": step_loss_avg, "grad": grad_norm,
             }
-            if is_distill:
-                traj_entry.update({
-                    "loss_kl": step_parts_accum["loss_kl"] / args.accum,
-                    "loss_nll": step_parts_accum["loss_nll"] / args.accum,
-                    "loss_anchor": step_parts_accum["loss_anchor"] / args.accum,
-                    "teacher_tag": teacher_tag,
-                    "kl_normalization": args.kl_normalization,
-                })
             with open(traj_path, "a") as f:
                 f.write(json.dumps(traj_entry) + "\n")
-
-        # Detection gate (distill only). Raises on abort; caught at main().
-        if detection is not None:
-            detection.after_step(step, step_loss_avg, grad_norm, lr,
-                                 tokens_consumed)
 
         if step % args.log_every == 0 and rank == 0:
             dt = time.time() - t_win
@@ -1111,11 +817,9 @@ def main():
     p = argparse.ArgumentParser()
 
     # Run mode
-    p.add_argument("--phase", choices=["fresh", "resume", "fresh-from-king"],
+    p.add_argument("--phase", choices=["fresh", "resume"],
                    required=True,
-                   help="fresh: legacy from king_dir; resume: from latest ckpt; "
-                        "fresh-from-king: distill-v1 from king_repo@king_revision "
-                        "with teacher + EMA + detection monitor armed.")
+                   help="fresh: train from king_dir; resume: from latest ckpt.")
     p.add_argument("--device", choices=["cuda", "cpu"], default="cuda",
                    help="cuda for production/torchrun; cpu for sanity test")
     p.add_argument("--out-dir", required=True)
@@ -1123,9 +827,9 @@ def main():
     # Model / data
     p.add_argument("--king-dir", default=DEFAULTS["king_dir"])
     p.add_argument("--king-repo", default=DEFAULTS["king_repo"],
-                   help="HF repo for fresh-from-king. Resolved via snapshot_download "
-                        "(pinned to --king-revision) into a local path that "
-                        "overrides --king-dir.")
+                   help="Optional: HF repo (e.g. unconst/Teutonic-VIII). When set, "
+                        "snapshot_download to a local path pinned by --king-revision; "
+                        "the resulting path overrides --king-dir.")
     p.add_argument("--king-revision", default=DEFAULTS["king_revision"],
                    help="HF commit sha for --king-repo (pin).")
     p.add_argument("--shard-cache-dir", default=DEFAULTS["shard_cache_dir"])
@@ -1133,56 +837,12 @@ def main():
     p.add_argument("--playlist-path", default=None,
                    help="Override playlist location. Default: {out_dir}/shard_order.json")
 
-    # Distill-v1 teacher + distillation + EMA + detection flags.
-    p.add_argument("--teacher-path", default=DEFAULTS["teacher_path"],
-                   help="Local path to A4B snapshot. Activates distillation.")
-    p.add_argument("--teacher-fallback-path", default=DEFAULTS["teacher_fallback_path"],
-                   help="Local path to E4B fallback snapshot (optional).")
-    p.add_argument("--teacher-tp", type=int, default=DEFAULTS["teacher_tp"],
-                   help="TP degree for primary teacher. Ignored if fallback activates.")
-    p.add_argument("--distill-alpha", type=float, default=DEFAULTS["distill_alpha"])
-    p.add_argument("--distill-temp", type=float, default=DEFAULTS["distill_temp"])
-    p.add_argument("--topk-teacher", type=int, default=DEFAULTS["topk_teacher"])
-    p.add_argument("--king-anchor-beta", type=float,
-                   default=DEFAULTS["king_anchor_beta"],
-                   help="0 disables anchor (frozen king not loaded).")
-    p.add_argument("--king-anchor-temp", type=float,
-                   default=DEFAULTS["king_anchor_temp"])
-    p.add_argument("--logit-dtype-softmax", "--logit-softmax-dtype",
-                   dest="logit_softmax_dtype",
-                   choices=["fp32", "bf16"],
-                   default=DEFAULTS["logit_softmax_dtype"])
-    p.add_argument("--probe-batch-size",
-                   dest="probe_batch_size",
-                   type=int,
-                   default=DEFAULTS["probe_batch_size"],
-                   help="Preflight NLL batch size. Default 16 sized for "
-                        "B200 (192 GB) and B300 (288 GB). Use 4 on 96 GB "
-                        "RTX 6000 Pro Blackwell to fit cross_entropy "
-                        "temp buffer (~B*32 GB at fp32 over V=262K).")
-    p.add_argument("--kl-normalization",
-                   dest="kl_normalization",
-                   choices=["none", "zscore"],
-                   default=DEFAULTS["kl_normalization"],
-                   help="Logit normalization before KL: 'none' is the "
-                        "production default (student on full-vocab simplex, "
-                        "teacher on K-dim slice). 'zscore' z-scores both "
-                        "sides over the K-dim slice — strips logit "
-                        "magnitude from the loss, focuses gradient on "
-                        "ranking transfer. Diagnostic for the teacher/"
-                        "student logit-scale-mismatch hypothesis.")
-    p.add_argument("--ema-decay", type=float, default=DEFAULTS["ema_decay"])
-    p.add_argument("--ema-device", choices=["cpu", "cuda"],
-                   default=DEFAULTS["ema_device"])
-    p.add_argument("--bos-prepend", dest="bos_prepend", action="store_true")
-    p.add_argument("--no-bos-prepend", dest="bos_prepend", action="store_false")
-    p.set_defaults(bos_prepend=DEFAULTS["bos_prepend"])
     p.add_argument("--gradient-checkpointing", dest="gradient_checkpointing",
                    action="store_true",
-                   help="Enable HF gradient_checkpointing_enable() on the "
-                        "student. Saves ~50% activation memory at ~25% "
-                        "throughput cost. Required when peak VRAM exceeds "
-                        "capacity (e.g., teacher+king+student+optim at mb=8).")
+                   help="Enable HF gradient_checkpointing_enable(). Saves "
+                        "~50%% activation memory at ~25%% throughput cost. "
+                        "Default OFF for Qwen3 8B on B200; enable on "
+                        "tighter-VRAM cards.")
     p.add_argument("--no-gradient-checkpointing", dest="gradient_checkpointing",
                    action="store_false")
     p.set_defaults(gradient_checkpointing=False)
@@ -1194,9 +854,8 @@ def main():
                         "to min_lr over the last --cooldown-tokens of "
                         "--total-tokens. Only used when --schedule wsd.")
     p.add_argument("--weight-decay", type=float, default=None,
-                   help="Override optimizer weight_decay. If unset, "
-                        "defaults to 0.01 under --phase fresh-from-king and "
-                        "0.1 otherwise.")
+                   help="Override optimizer weight_decay. Default: "
+                        f"{DEFAULTS['weight_decay']}.")
     p.add_argument("--log-every-timer", type=int,
                    default=DEFAULTS["log_every_timer"],
                    help="Steps between timing-decomposition reports.")
@@ -1286,17 +945,15 @@ def main():
                         "regardless of rolling window position.")
 
     # Stack toggles — Teutonic-VIII (Qwen3) defaults: Liger ON + compile ON.
-    # Qwen3 has clean Liger support (apply_liger_kernel_to_qwen3 verified
-    # available in liger-kernel 0.7.0); FA2 is the sweet spot for head_dim=128.
-    # Liger support for Gemma4 is unverified; FA2 may not compile cleanly
-    # against Gemma4 in every flash-attn build; sdpa is the eval-server's
-    # known-good path.
+    # apply_liger_kernel_to_qwen3 is verified available in liger-kernel 0.7.0;
+    # FA2 is the head_dim=128 sweet spot. Gemma3 family fallback exists in
+    # apply_liger_to_model() dispatch but is no longer the active arch.
     p.add_argument("--use-liger", dest="use_liger", action="store_true")
     p.add_argument("--no-liger", dest="use_liger", action="store_false")
     p.add_argument("--use-compile", dest="use_compile", action="store_true")
     p.add_argument("--no-compile", dest="use_compile", action="store_false")
     p.set_defaults(use_liger=True, use_compile=True)
-    p.add_argument("--attn-impl", default="sdpa",
+    p.add_argument("--attn-impl", default="flash_attention_2",
                    choices=["flash_attention_2", "sdpa", "eager"])
 
     # Logging
@@ -1313,12 +970,9 @@ def main():
         args.full_ckpt_every_steps = args.ckpt_every
         args.submission_ckpt_every_steps = args.ckpt_every
 
-    # Weight decay: silent-misfire guard. Distill fine-tuning wants wd=0.01,
-    # legacy pretraining wants wd=0.1. If the user didn't explicitly pass
-    # --weight-decay, pick per phase; otherwise honor the explicit value.
+    # Weight decay default. --weight-decay overrides if given.
     if args.weight_decay is None:
-        args.weight_decay = (0.01 if args.phase == "fresh-from-king"
-                             else DEFAULTS["weight_decay"])
+        args.weight_decay = DEFAULTS["weight_decay"]
 
     # Resolve --king-repo + --king-revision → local path into --king-dir if
     # provided. Pinned via revision so we can guarantee reproducibility.
@@ -1342,23 +996,7 @@ def main():
                 f"{args.king_revision[:12]}: {type(e).__name__}: {e}")
         args.king_dir = local
 
-    if args.phase == "fresh-from-king":
-        # Mandatory prereqs for distill runs — fail early with a clear message.
-        missing = []
-        if not args.teacher_path:
-            missing.append("--teacher-path")
-        if not args.king_dir:
-            missing.append("--king-dir (or --king-repo + --king-revision)")
-        if missing:
-            raise SystemExit(
-                f"--phase fresh-from-king requires: {', '.join(missing)}"
-            )
-
-    try:
-        train(args)
-    except (KingSabotageSuspected, TeacherMisloaded) as e:
-        print(f"[ABORT] {type(e).__name__}: {e}", flush=True)
-        sys.exit(2)
+    train(args)
 
 
 if __name__ == "__main__":

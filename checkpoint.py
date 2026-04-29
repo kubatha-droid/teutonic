@@ -111,6 +111,7 @@ def save_checkpoint(
     world_size: int,
     tokens_consumed: Optional[int] = None,
     base_seed: Optional[int] = None,
+    ema_state_dict: Optional[dict] = None,
 ) -> None:
     """Save full checkpoint. All ranks gather RNG; rank 0 writes.
 
@@ -121,8 +122,11 @@ def save_checkpoint(
     resume can deterministically synthesize per-rank RNG states for ranks
     that weren't present in the saved checkpoint (see synthesize_rank_rng).
 
-    Either kwarg may be None for backward compat with older callers; the
-    loader will fill in from runtime args with a warn at resume time.
+    ema_state_dict is the EMA shadow-parameter dict (fp32 CPU tensors). None
+    disables EMA persistence; loader returns None for this slot on reload.
+
+    Any kwarg may be None for backward compat with older callers; the loader
+    will fill in from runtime args with a warn at resume time.
 
     Layout:
       {out_dir}/step_NNNNNNN.tmp/       during write
@@ -169,6 +173,7 @@ def save_checkpoint(
                 "loader": loader.get_state(),
                 "all_rng": all_rng,
                 "world_size": world_size,
+                "ema": ema_state_dict,
             }
             torch.save(ckpt, tmp_dir / "state.pt")
             os.replace(tmp_dir, final_dir)
@@ -193,12 +198,15 @@ def load_latest_checkpoint(
     world_size: int,
     device: torch.device,
     base_seed_fallback: Optional[int] = None,
-) -> tuple[int, Optional[int], Optional[int]]:
-    """Restore latest checkpoint, returning (step, tokens_consumed, base_seed).
+) -> tuple[int, Optional[int], Optional[int], Optional[dict]]:
+    """Restore latest checkpoint, returning
+    (step, tokens_consumed, base_seed, ema_state_dict).
 
-    tokens_consumed and base_seed are None if the on-disk checkpoint predates
-    their addition. Callers with fallbacks (args.seed for base_seed, step ×
-    tokens_per_step for tokens_consumed) should fill in on None.
+    tokens_consumed, base_seed, and ema_state_dict are None if the on-disk
+    checkpoint predates their addition. Callers with fallbacks (args.seed
+    for base_seed, step × tokens_per_step for tokens_consumed) should fill
+    in on None. EMA None means the caller should initialize a fresh EMA
+    tracker from live weights.
 
     base_seed_fallback is used when the ckpt lacks base_seed AND the caller
     needs a value for world-size-up RNG synthesis on the SAME load call
@@ -210,7 +218,7 @@ def load_latest_checkpoint(
     RNG states for new ranks via synthesize_rank_rng; scale-down discards
     saved ranks beyond the new world_size.
 
-    Returns (0, None, None) when no checkpoint exists.
+    Returns (0, None, None, None) when no checkpoint exists.
 
     Rank 0 determines which checkpoint to load (from latest.json, falling
     back to scanning step_NNNNNNN/ dirs), then broadcasts the path. All
@@ -256,7 +264,7 @@ def load_latest_checkpoint(
         ckpt_path_str = str(ckpt_path) if ckpt_path is not None else ""
 
     if not ckpt_path_str:
-        return 0, None, None
+        return 0, None, None, None
 
     ckpt = torch.load(
         ckpt_path_str,
@@ -307,11 +315,15 @@ def load_latest_checkpoint(
     tokens_raw = ckpt.get("tokens_consumed")
     tokens_consumed = int(tokens_raw) if tokens_raw is not None else None
 
+    # EMA is absent in pre-distill-v1 checkpoints — caller will init fresh.
+    ema_sd = ckpt.get("ema")
+
     _log(rank, f"resumed from step {ckpt['step']} "
                f"(tokens_consumed={tokens_consumed if tokens_consumed is not None else 'LEGACY'}, "
                f"base_seed={base_seed if base_seed is not None else 'LEGACY'}, "
+               f"ema={'present' if ema_sd is not None else 'absent'}, "
                f"saved_ws={saved_world_size}, current_ws={world_size})")
-    return int(ckpt["step"]), tokens_consumed, base_seed
+    return int(ckpt["step"]), tokens_consumed, base_seed, ema_sd
 
 
 # --------------------------------------------------------------------------
@@ -503,6 +515,7 @@ def save_submission_checkpoint(
     extra_metadata: Optional[dict] = None,
     probe_config_from: Optional[str] = None,
     probe_device: str = "cuda:0",
+    ema_state_dict_override: Optional[dict] = None,
 ) -> Optional[Path]:
     """Rank 0 writes bf16 weights-only safetensors plus appended metadata.
 
@@ -510,6 +523,12 @@ def save_submission_checkpoint(
     against the new submission and records the verdict in the metadata file
     under `local_probe_result`. Other ranks block at a barrier until rank 0
     finishes both the write and (if requested) the probe.
+
+    ema_state_dict_override: when given, the submission weights come from
+    this dict (already EMA-materialized, typically via
+    `EmaTracker.materialize_submission_state_dict(live_model)`). The live
+    model is still used by the post-save probe, which wants whichever
+    weights are currently resident on the GPU.
 
     Output:
       {out_dir}/submissions/step_NNNNNNN.safetensors
@@ -526,10 +545,17 @@ def save_submission_checkpoint(
     sub_dir.mkdir(parents=True, exist_ok=True)
 
     raw = unwrap_model(model)
-    state_dict = {
-        k: v.detach().to(torch.bfloat16).cpu().contiguous()
-        for k, v in raw.state_dict().items()
-    }
+    if ema_state_dict_override is not None:
+        # EMA-materialized dict is already CPU bf16; keep as-is.
+        state_dict = {
+            k: (v if v.dtype == torch.bfloat16 else v.to(torch.bfloat16)).cpu().contiguous()
+            for k, v in ema_state_dict_override.items()
+        }
+    else:
+        state_dict = {
+            k: v.detach().to(torch.bfloat16).cpu().contiguous()
+            for k, v in raw.state_dict().items()
+        }
 
     # Strip tied lm_head at save time to match the HF save_pretrained layout
     # (which the seed king uses: 311 tensors, no lm_head). Our state_dict

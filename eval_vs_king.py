@@ -77,12 +77,20 @@ def load_challenger_from_local(path: str, config_from: str, device: str,
     token = os.environ.get("HF_TOKEN") or None
     cfg = AutoConfig.from_pretrained(config_from, token=token,
                                       revision=revision or None)
+    # Our submission format ALWAYS strips lm_head.weight to match a tied
+    # layout (submit_trained.py invariant). When the king's config has
+    # tie_word_embeddings=False (e.g., iris-999), from_config would build an
+    # untied model whose lm_head stays randomly initialised because the
+    # submission file has no lm_head.weight -> challenger loss becomes
+    # garbage. Force tie=True on the challenger build config regardless of
+    # the king's setting so the missing lm_head re-ties to embed_tokens.
     last_exc: BaseException | None = None
     for attn_impl in ("flash_attention_2", "sdpa", "eager"):
         model = None
         try:
             cfg_copy = cfg.__class__.from_dict(cfg.to_dict())
             cfg_copy.attn_implementation = attn_impl
+            cfg_copy.tie_word_embeddings = True
             model = AutoModelForCausalLM.from_config(
                 cfg_copy, torch_dtype=torch.bfloat16,
             )

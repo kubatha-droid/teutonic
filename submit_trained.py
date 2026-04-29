@@ -45,6 +45,72 @@ DASHBOARD_URL = os.environ.get(
 SEED_REPO_DEFAULT = "unconst/Teutonic-III"
 
 
+# Strict whitelist of filenames permitted for HF upload. Anything not on
+# this list (training_state, optimizer.pt, loss logs, trainer_args, any
+# distill_v1 artifact, abort dumps, etc.) is excluded with a loud warning
+# regardless of how it ended up in the staging dir. Patterns are matched
+# with fnmatch so `model-*.safetensors` covers sharded saves.
+ALLOWED_UPLOAD_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "model-*.safetensors",
+    "model.safetensors.index.json",
+    "tokenizer.model",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "README.md",
+)
+
+# The only model-card content we publish. Overrides whatever README.md the
+# king snapshot or the user's working tree dropped into staging, so nothing
+# from training-time notes or loss logs can leak via the model card.
+MINIMAL_README = """---
+license: apache-2.0
+library_name: transformers
+---
+"""
+
+
+def _is_whitelisted(name: str) -> bool:
+    import fnmatch
+    return any(fnmatch.fnmatchcase(name, pat) for pat in ALLOWED_UPLOAD_PATTERNS)
+
+
+def filter_staging_for_upload(stage: Path) -> tuple[list[str], list[str]]:
+    """Return (allowed, rejected) filenames in `stage`. Logs a WARNING for
+    each rejected file. Directory entries are always rejected (we never
+    upload subdirectories)."""
+    allowed: list[str] = []
+    rejected: list[str] = []
+    for p in sorted(stage.iterdir()):
+        if not p.is_file():
+            rejected.append(p.name + "/")
+            log.warning("upload excluded (not a regular file): %s", p.name)
+            continue
+        if _is_whitelisted(p.name):
+            allowed.append(p.name)
+        else:
+            rejected.append(p.name)
+            log.warning("upload excluded (not in whitelist): %s (%s)",
+                        p.name, human_gb(p.stat().st_size))
+    return allowed, rejected
+
+
+def write_minimal_readme(stage: Path) -> None:
+    """Write the minimal README.md to the staging dir, overwriting any
+    existing README.md. Called immediately before upload so nothing from
+    training-time notes leaks via the model card."""
+    readme = stage / "README.md"
+    prev_existed = readme.exists()
+    readme.write_text(MINIMAL_README)
+    if prev_existed:
+        log.info("README.md: overwrote existing with minimal card")
+    else:
+        log.info("README.md: wrote minimal card")
+
+
 def fetch_dashboard_king() -> dict | None:
     """Fetch current king info from the dashboard.
 
@@ -85,6 +151,111 @@ def sha256_safetensors_dir(path: Path) -> str:
 
 def human_gb(n: int) -> str:
     return f"{n / 1e9:.2f} GB"
+
+
+def normalize_staged_tie_embedding(stage: Path) -> dict:
+    """Force tie_word_embeddings=True in staged config.json and strip
+    lm_head.weight from the challenger safetensors if present. Some historical
+    kings (iris-999) ship tie=false; copying that config through ships a
+    challenger that the validator loads with a random lm_head = ~12 nats.
+
+    Returns a small summary dict (source_tie, dropped_keys, new_size_bytes).
+    Raises on any inconsistency that would silently corrupt the submission.
+    """
+    from safetensors.torch import load_file as _load, save_file as _save
+
+    cfg_path = stage / "config.json"
+    with open(cfg_path) as f:
+        cfg = json.load(f)
+    source_tie = bool(cfg.get("tie_word_embeddings", False))
+    cfg["tie_word_embeddings"] = True
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+    model_files = sorted(stage.glob("*.safetensors"))
+    if not model_files:
+        raise AssertionError(f"no *.safetensors in staging dir {stage}")
+    if len(model_files) > 1:
+        raise AssertionError(
+            f"normalize expects single-file challenger, got {len(model_files)}"
+        )
+    dst = model_files[0]
+    sd = _load(str(dst), device="cpu")
+    if "model.embed_tokens.weight" not in sd:
+        raise AssertionError(
+            "model.embed_tokens.weight missing from challenger — "
+            "re-tie on download would fail"
+        )
+    dropped: list[str] = []
+    if "lm_head.weight" in sd:
+        lm_shape = tuple(sd["lm_head.weight"].shape)
+        emb_shape = tuple(sd["model.embed_tokens.weight"].shape)
+        if lm_shape != emb_shape:
+            raise AssertionError(
+                f"lm_head.weight {lm_shape} vs embed_tokens.weight {emb_shape} "
+                f"shapes differ — tied layout would re-tie to wrong weights"
+            )
+        del sd["lm_head.weight"]
+        dropped.append("lm_head.weight")
+        tmp = dst.with_suffix(".safetensors.tmp")
+        _save(sd, str(tmp))
+        os.replace(tmp, dst)
+
+    new_size = dst.stat().st_size
+    if source_tie:
+        log.info("tied embeddings: staged config already tie=True; "
+                 "dropped=%s, new size=%s", dropped, human_gb(new_size))
+    else:
+        log.warning("tied embeddings: source config had tie=False — FORCED to "
+                    "True in staged config; dropped=%s, new size=%s",
+                    dropped, human_gb(new_size))
+    return {"source_tie": source_tie, "dropped": dropped, "new_size_bytes": new_size}
+
+
+def assert_upload_safe(stage: Path) -> None:
+    """Hard-refuse upload unless the staged repo is internally consistent
+    with a tied-embedding layout. Called immediately before the upload — any
+    AssertionError here aborts submission.
+    """
+    from safetensors import safe_open
+
+    cfg_path = stage / "config.json"
+    if not cfg_path.exists():
+        raise AssertionError(f"staged config.json missing: {cfg_path}")
+    with open(cfg_path) as f:
+        cfg = json.load(f)
+    if cfg.get("tie_word_embeddings") is not True:
+        raise AssertionError(
+            f"staged config tie_word_embeddings="
+            f"{cfg.get('tie_word_embeddings')!r} — must be True. "
+            f"Refusing upload (validator would see random lm_head)."
+        )
+
+    model_files = sorted(stage.glob("*.safetensors"))
+    if not model_files:
+        raise AssertionError("no *.safetensors in staging dir")
+    embed_shape: Optional[tuple[int, ...]] = None
+    lm_head_shape: Optional[tuple[int, ...]] = None
+    for sf in model_files:
+        with safe_open(str(sf), framework="pt") as f:
+            for k in f.keys():
+                if k == "model.embed_tokens.weight":
+                    embed_shape = tuple(f.get_slice(k).get_shape())
+                elif k == "lm_head.weight":
+                    lm_head_shape = tuple(f.get_slice(k).get_shape())
+    if embed_shape is None:
+        raise AssertionError(
+            "model.embed_tokens.weight absent from state_dict — "
+            "re-tie on download would fail. Refusing upload."
+        )
+    if lm_head_shape is not None and lm_head_shape != embed_shape:
+        raise AssertionError(
+            f"lm_head.weight {lm_head_shape} vs embed_tokens.weight "
+            f"{embed_shape} shape mismatch — refusing upload."
+        )
+    log.info("upload safety: tie=True, embed_tokens %s, lm_head %s — PASS",
+             embed_shape,
+             "matches" if lm_head_shape else "stripped (re-tie on download)")
 
 
 def main() -> int:
@@ -257,35 +428,11 @@ def main() -> int:
             log.error(f"staging is missing required file: {required}")
             return 1
 
-    # Normalize tied-embedding layout. HF's save_pretrained omits lm_head.weight
-    # when config.tie_word_embeddings is true (it's aliased to embed_tokens),
-    # so king's safetensors has 311 tensors. Strip the duplicate here to match
-    # king's layout.
-    #
-    # NOTE: checkpoint.py::save_submission_checkpoint now strips lm_head.weight
-    # at save time (Task 1, April 22). For any submission produced after that,
-    # this block is a no-op — `dropped` is empty, `if dropped:` short-circuits,
-    # no rewrite happens. Retained defensively for:
-    #   (a) submissions saved BEFORE the save-side strip landed (still on disk
-    #       and still valid for chain submission);
-    #   (b) external safetensors files passed via --submission-path that
-    #       weren't produced by our save_submission_checkpoint.
-    # Can be removed in a future cleanup once no pre-strip submissions remain.
-    with open(stage / "config.json") as f:
-        stage_cfg = json.load(f)
-    if stage_cfg.get("tie_word_embeddings"):
-        from safetensors.torch import load_file as _load, save_file as _save
-        sd = _load(str(dst), device="cpu")
-        dropped = [k for k in ("lm_head.weight",) if k in sd]
-        if dropped:
-            for k in dropped:
-                del sd[k]
-            tmp = dst.with_suffix(".safetensors.tmp")
-            _save(sd, str(tmp))
-            os.replace(tmp, dst)
-            log.info("tied embeddings: dropped %s from challenger "
-                     "(matches king layout). New size: %s",
-                     ", ".join(dropped), human_gb(dst.stat().st_size))
+    # Unconditionally normalize to tied layout: staged config tie=True,
+    # lm_head.weight stripped from challenger if still present. Source king's
+    # config is not trusted (iris-999 ships tie=false and would poison the
+    # submission if passed through).
+    normalize_staged_tie_embedding(stage)
 
     challenger_hash = sha256_safetensors_dir(stage)
     log.info("challenger SHA256: %s", challenger_hash)
@@ -293,21 +440,36 @@ def main() -> int:
     payload = f"{king_hash[:16]}:{challenger_repo}:{challenger_hash}"
     log.info("chain payload (%d chars): %s", len(payload), payload)
 
-    # Show what would be uploaded.
-    log.info("staging contents:")
+    # Write the minimal model card, overriding anything in staging.
+    # Do this BEFORE the whitelist filter so README.md is in the allowed set.
+    write_minimal_readme(stage)
+
+    # Apply the strict whitelist. Rejected files get a WARNING line each —
+    # anything that was in staging but won't be uploaded is flagged loudly.
+    allowed, rejected = filter_staging_for_upload(stage)
+
+    # Hard gate: config + state_dict must be consistent with tied layout.
+    # Any inconsistency raises; never let a broken submission reach the chain.
+    assert_upload_safe(stage)
+
+    log.info("upload plan (whitelisted, %d file%s):",
+             len(allowed), "" if len(allowed) == 1 else "s")
     total = 0
-    for p in sorted(stage.iterdir()):
-        if p.is_file():
-            sz = p.stat().st_size
-            total += sz
-            log.info("  %-40s %s", p.name, human_gb(sz))
-    log.info("staging total: %s", human_gb(total))
+    for name in allowed:
+        sz = (stage / name).stat().st_size
+        total += sz
+        log.info("  %-40s %s", name, human_gb(sz))
+    log.info("upload total: %s", human_gb(total))
+    if rejected:
+        log.warning("%d file%s excluded from upload (see warnings above): %s",
+                    len(rejected), "" if len(rejected) == 1 else "s",
+                    ", ".join(rejected))
 
     if dry:
         log.info("DRY RUN — would now:")
         log.info("  1. api.create_repo('%s', exist_ok=True, private=False)", challenger_repo)
         log.info("  2. api.upload_folder(folder='%s', repo='%s',", stage, challenger_repo)
-        log.info("       allow_patterns=['*.safetensors','config.json','tokenizer*','special_tokens*'])")
+        log.info("       allow_patterns=%s)", list(ALLOWED_UPLOAD_PATTERNS))
         log.info("  3. subtensor.set_reveal_commitment(wallet, netuid=%d,", NETUID)
         log.info("       data='%s', blocks_until_reveal=%d)", payload, args.blocks_until_reveal)
         log.info("staging preserved at %s for inspection", stage)
@@ -325,8 +487,10 @@ def main() -> int:
         repo_id=challenger_repo,
         commit_message=(f"Trained submission from {args.hotkey} "
                         f"(file={sub_path.name}, sha={challenger_hash[:16]})"),
-        allow_patterns=["*.safetensors", "config.json", "tokenizer*",
-                        "special_tokens*", "generation_config.json"],
+        # Strict whitelist — matches the filter_staging_for_upload patterns.
+        # Server-side glob filter is a belt-and-suspenders layer against any
+        # file added to staging between our local filter call and the upload.
+        allow_patterns=list(ALLOWED_UPLOAD_PATTERNS),
         token=HF_TOKEN,
     )
     log.info("upload complete in %.1fs: https://huggingface.co/%s",

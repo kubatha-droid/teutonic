@@ -73,6 +73,20 @@ library_name: transformers
 """
 
 
+# HF transformers AutoConfig auto-injects metadata that would expose operator
+# paths, king revisions, and stack choices on submission upload. Strip during
+# normalize_staged_tie_embedding's config.json read/write pass.
+LEAKY_CONFIG_KEYS: tuple[str, ...] = (
+    "_name_or_path",
+    "_commit_hash",
+    "_attn_implementation_internal",
+    "transformers_version",
+    "auto_map",
+    "_diffusers_version",
+    "_pipeline_tag",
+)
+
+
 def _is_whitelisted(name: str) -> bool:
     import fnmatch
     return any(fnmatch.fnmatchcase(name, pat) for pat in ALLOWED_UPLOAD_PATTERNS)
@@ -169,6 +183,12 @@ def normalize_staged_tie_embedding(stage: Path) -> dict:
         cfg = json.load(f)
     source_tie = bool(cfg.get("tie_word_embeddings", False))
     cfg["tie_word_embeddings"] = True
+    # Strip leaky metadata: HF transformers auto-injects these on load,
+    # exposing operator paths (_name_or_path), king revision (_commit_hash),
+    # stack choice (_attn_implementation_internal), and library version.
+    dropped_cfg_keys = [k for k in LEAKY_CONFIG_KEYS if k in cfg]
+    for k in dropped_cfg_keys:
+        del cfg[k]
     with open(cfg_path, "w") as f:
         json.dump(cfg, f, indent=2)
 
@@ -209,7 +229,8 @@ def normalize_staged_tie_embedding(stage: Path) -> dict:
         log.warning("tied embeddings: source config had tie=False — FORCED to "
                     "True in staged config; dropped=%s, new size=%s",
                     dropped, human_gb(new_size))
-    return {"source_tie": source_tie, "dropped": dropped, "new_size_bytes": new_size}
+    return {"source_tie": source_tie, "dropped": dropped, "new_size_bytes": new_size,
+            "dropped_config_keys": dropped_cfg_keys}
 
 
 def assert_upload_safe(stage: Path) -> None:
@@ -238,6 +259,12 @@ def assert_upload_safe(stage: Path) -> None:
     lm_head_shape: Optional[tuple[int, ...]] = None
     for sf in model_files:
         with safe_open(str(sf), framework="pt") as f:
+            meta = f.metadata() or {}
+            if meta:
+                raise AssertionError(
+                    f"safetensors {sf.name} has non-empty header metadata "
+                    f"{meta!r} - refusing upload (potential training-intel leak)"
+                )
             for k in f.keys():
                 if k == "model.embed_tokens.weight":
                     embed_shape = tuple(f.get_slice(k).get_shape())
@@ -480,6 +507,11 @@ def main() -> int:
     log.info("creating HF repo: %s", challenger_repo)
     api.create_repo(challenger_repo, exist_ok=True, private=False, token=HF_TOKEN)
 
+    # TODO(sanitization): generation_config.json is currently uploaded as-is.
+    # Standard fields (bos_token_id, eos_token_id, transformers_version,
+    # _from_model_config) are bounded and low-risk. Audit whenever king's
+    # generation_config gains custom fields (sampling defaults, repetition
+    # penalties, etc.) that could hint at our use case.
     log.info("uploading staging -> %s (this takes minutes for ~7.8 GB)", challenger_repo)
     t0 = time.time()
     api.upload_folder(

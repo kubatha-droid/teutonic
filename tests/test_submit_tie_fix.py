@@ -160,3 +160,64 @@ def test_end_to_end_iris_999_regression(tmp_path: Path) -> None:
     with safe_open(str(tmp_path / "model.safetensors"), framework="pt") as f:
         assert "lm_head.weight" not in set(f.keys())
         assert "model.embed_tokens.weight" in set(f.keys())
+
+
+
+# ---- sanitization hardening (added in step 14a-pre) ------------------------
+
+
+def test_normalize_strips_leaky_config_keys(tmp_path: Path) -> None:
+    """Leaky HF-injected config keys must be stripped during normalization
+    (Gap A): _name_or_path exposes operator filesystem layout, _commit_hash
+    reveals which exact king revision we trained from, etc.
+    """
+    cfg = {
+        "architectures": ["Gemma4ForCausalLM"],
+        "hidden_size": HIDDEN,
+        "vocab_size": VOCAB,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+        # Leaky keys (all 7 in LEAKY_CONFIG_KEYS):
+        "_name_or_path": "/root/teutonic/king_cache/iris-999@deadbeef",
+        "_commit_hash": "deadbeefcafebabe1234567890abcdef12345678",
+        "_attn_implementation_internal": "flash_attention_2",
+        "transformers_version": "5.5.4",
+        "auto_map": {"AutoConfig": "configuration_iris.IrisConfig"},
+        "_diffusers_version": "0.0.0",
+        "_pipeline_tag": "text-generation",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg, indent=2))
+    _write_tiny_model(tmp_path, include_lm_head=False)
+
+    summary = mod.normalize_staged_tie_embedding(tmp_path)
+
+    out_cfg = json.loads((tmp_path / "config.json").read_text())
+    # All leaky keys stripped
+    for k in mod.LEAKY_CONFIG_KEYS:
+        assert k not in out_cfg, f"leaky key {k!r} survived normalize"
+    # Non-leaky keys preserved (incl. tie_word_embeddings forced True)
+    assert out_cfg["architectures"] == ["Gemma4ForCausalLM"]
+    assert out_cfg["hidden_size"] == HIDDEN
+    assert out_cfg["vocab_size"] == VOCAB
+    assert out_cfg["torch_dtype"] == "bfloat16"
+    assert out_cfg["tie_word_embeddings"] is True
+    # Summary reports what was dropped
+    assert "dropped_config_keys" in summary
+    assert set(summary["dropped_config_keys"]) == set(mod.LEAKY_CONFIG_KEYS)
+
+
+def test_assert_upload_safe_refuses_safetensors_metadata(tmp_path: Path) -> None:
+    """Upload aborts if any *.safetensors in stage carries header metadata
+    (Gap B). Defends against future code accidentally introducing a metadata
+    leak vector."""
+    _write_config(tmp_path, tie=True)
+    # Write a safetensors file WITH non-empty header metadata.
+    sd = {
+        "model.embed_tokens.weight": torch.zeros((VOCAB, HIDDEN), dtype=torch.bfloat16),
+        "model.layers.0.input_layernorm.weight": torch.ones((HIDDEN,), dtype=torch.bfloat16),
+    }
+    save_file(sd, str(tmp_path / "model.safetensors"),
+              metadata={"step": "12345", "loss": "2.51"})
+
+    with pytest.raises(AssertionError, match="header metadata"):
+        mod.assert_upload_safe(tmp_path)

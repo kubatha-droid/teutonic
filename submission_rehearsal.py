@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Submission-pipeline rehearsal using the seed429/Teutonic-III-9 king
+"""Submission-pipeline rehearsal using the unconst/Teutonic-VIII king
 snapshot as a stand-in for a real trained submission. Exercises the
 entire HF upload + reload + delete path WITHOUT touching the chain.
 
@@ -10,7 +10,7 @@ Flow:
   3. Apply ALLOWED_UPLOAD_PATTERNS whitelist; log rejected files.
   4. Create throwaway HF repo and upload_folder with whitelist patterns.
   5. Fresh snapshot_download to a new local dir.
-  6. Load with AutoModelForCausalLM; verify Gemma4ForCausalLM architecture.
+  6. Load with AutoModelForCausalLM; verify Qwen3ForCausalLM architecture.
   7. One-sequence forward, verify logits shape [1, 8, 262144].
   8. Delete the HF repo.
 """
@@ -32,7 +32,8 @@ logging.basicConfig(
 log = logging.getLogger("rehearsal")
 
 REPO_SUFFIX = "distill-submission-rehearsal-DELETE"
-KING_DIR = Path("/root/teutonic/king_candidates/b6bab46dbd55")  # seed429/Teutonic-III-9
+KING_REPO = "unconst/Teutonic-VIII"  # current Teutonic-VIII king (HF repo ID)
+KING_SNAPSHOT_DIR = Path("/tmp/rehearsal_king_snapshot")  # populated via snapshot_download in main()
 STAGE_DIR = Path("/tmp/rehearsal_stage")
 REDL_DIR = Path("/tmp/rehearsal_reload")
 
@@ -56,7 +57,23 @@ def main() -> int:
     api = HfApi(token=HF_TOKEN)
     who = api.whoami().get("name", "?")
     log.info("HF whoami: %s", who)
-    challenger_repo = f"{who}/Teutonic-III-{REPO_SUFFIX}"
+    # Step 14a: rehearsal repo name uses the coldkey-prefix pattern locked
+    # in for production. Placeholder "00000000" is used here because the
+    # rehearsal doesn't derive a real coldkey (no chain commit happens).
+    REHEARSAL_PREFIX = "00000000"
+    challenger_repo = f"{who}/Teutonic-VIII-{REHEARSAL_PREFIX}-{REPO_SUFFIX}"
+
+    # Download king from HF (Teutonic-VIII = unconst/Teutonic-VIII).
+    if KING_SNAPSHOT_DIR.exists():
+        shutil.rmtree(KING_SNAPSHOT_DIR)
+    log.info("downloading king snapshot: %s", KING_REPO)
+    snapshot_download(
+        repo_id=KING_REPO,
+        local_dir=str(KING_SNAPSHOT_DIR),
+        token=HF_TOKEN,
+        allow_patterns=["*.safetensors", "config.json", "tokenizer*",
+                        "special_tokens*", "generation_config.json"],
+    )
 
     # --- Step 1: build staging dir from king snapshot ---
     if STAGE_DIR.exists():
@@ -64,7 +81,7 @@ def main() -> int:
     STAGE_DIR.mkdir(parents=True)
 
     # Copy all king files (we'll filter on upload).
-    for p in sorted(KING_DIR.iterdir()):
+    for p in sorted(KING_SNAPSHOT_DIR.iterdir()):
         if p.is_file():
             shutil.copy2(p, STAGE_DIR / p.name)
             log.info("staged: %s (%.2f GB)", p.name, p.stat().st_size / 1e9)
@@ -156,7 +173,7 @@ def main() -> int:
     log.info("config arch: %s, vocab: %d, hidden: %d, layers: %d, head_dim: %d",
              cfg.architectures, cfg.vocab_size, cfg.hidden_size,
              cfg.num_hidden_layers, cfg.head_dim)
-    assert cfg.architectures == ["Gemma4ForCausalLM"], \
+    assert cfg.architectures == ["Qwen3ForCausalLM"], \
         f"wrong architecture: {cfg.architectures}"
     assert cfg.tie_word_embeddings is True, \
         f"re-downloaded config has tie_word_embeddings={cfg.tie_word_embeddings}"
@@ -195,11 +212,11 @@ def main() -> int:
     # built from.
     log.info("loading king-source for identity reference...")
     king_model = AutoModelForCausalLM.from_pretrained(
-        str(KING_DIR),
+        str(KING_SNAPSHOT_DIR),
         torch_dtype=torch.bfloat16,
         attn_implementation="sdpa",
     ).to("cpu").eval()
-    king_tok = AutoTokenizer.from_pretrained(str(KING_DIR))
+    king_tok = AutoTokenizer.from_pretrained(str(KING_SNAPSHOT_DIR))
     king_losses: list[float] = []
     for s in samples:
         ids = king_tok(s, return_tensors="pt").input_ids

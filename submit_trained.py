@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Submit a trained Teutonic-III checkpoint to HF + Bittensor.
+"""Submit a trained Teutonic-VIII checkpoint to HF + Bittensor.
 
 Unlike miner.py (which creates a noise-perturbation of the king), this
 uploads a specific trained .safetensors file as the challenger. The chain
 payload format is preserved from miner.py so the validator decodes it the
 same way.
 
-Expected repo name: <hf-user>/Teutonic-III-<suffix>  (regex-matches
-^[^/]+/Teutonic-III-.+$ which the validator enforces).
+Expected repo name: <hf-user>/Teutonic-VIII-<coldkey-prefix>-<suffix>  (regex-matches
+^[^/]+/Teutonic-VIII-.+$ which the validator enforces, plus coldkey prefix gate per a36e71d).
 
 Default mode is DRY-RUN (prints plan, touches no external system). Pass
 --go to actually create the repo, upload the weights, and submit the
@@ -42,7 +42,7 @@ DASHBOARD_URL = os.environ.get(
     "TEUTONIC_DASHBOARD_URL",
     "https://s3.hippius.com/teutonic-sn3/dashboard.json",
 )
-SEED_REPO_DEFAULT = "unconst/Teutonic-III"
+SEED_REPO_DEFAULT = "unconst/Teutonic-VIII"
 
 
 # Strict whitelist of filenames permitted for HF upload. Anything not on
@@ -285,8 +285,22 @@ def assert_upload_safe(stage: Path) -> None:
              "matches" if lm_head_shape else "stripped (re-tie on download)")
 
 
+def derive_coldkey_prefix(wallet_name: str, prefix_len: int = 8) -> str:
+    """Read the bittensor wallet's coldkey ss58 and return its first
+    `prefix_len` chars. Validator default is 8 (env-tunable via
+    TEUTONIC_COLDKEY_PREFIX_LEN); we lock to 8 for stability."""
+    import bittensor as bt
+    w = bt.Wallet(name=wallet_name)
+    ss58 = w.coldkeypub.ss58_address
+    if len(ss58) < prefix_len:
+        raise RuntimeError(
+            f"coldkey ss58 {ss58!r} shorter than required prefix length {prefix_len}"
+        )
+    return ss58[:prefix_len]
+
+
 def main() -> int:
-    p = argparse.ArgumentParser(description="Submit a trained Teutonic-III checkpoint")
+    p = argparse.ArgumentParser(description="Submit a trained Teutonic-VIII checkpoint")
     p.add_argument("--submission-path", required=True,
                    help="Path to trained .safetensors file")
     p.add_argument("--hotkey", required=True,
@@ -295,7 +309,7 @@ def main() -> int:
     p.add_argument("--hf-user", required=True,
                    help="HuggingFace username (repo owner)")
     p.add_argument("--suffix", required=True,
-                   help="Repo suffix; final repo = <hf-user>/Teutonic-III-<suffix>")
+                   help="Repo suffix; final repo = <hf-user>/Teutonic-VIII-<coldkey-prefix>-<suffix>")
     p.add_argument("--seed-repo", default=None,
                    help="Override king repo. Default: auto-detected from "
                         "dashboard (current chain king). Fallback: "
@@ -314,7 +328,23 @@ def main() -> int:
                    help="Where to stage the challenger repo for upload")
     p.add_argument("--go", action="store_true",
                    help="Actually execute. Without --go, this is a dry run.")
+    p.add_argument("--wallet-name", default=WALLET_NAME,
+                   help=f"Bittensor wallet name (default: {WALLET_NAME}). Used "
+                        "for chain submit AND for auto-deriving --coldkey-prefix "
+                        "if not supplied.")
+    p.add_argument("--coldkey-prefix", default=None,
+                   help="First 8 chars of miner coldkey ss58 (case-insensitive "
+                        "substring required in HF repo name per validator gate "
+                        "a36e71d). Auto-derived from --wallet-name if not supplied.")
     args = p.parse_args()
+
+    # Auto-derive coldkey prefix from wallet if not supplied. Reads coldkey
+    # ss58 via bittensor SDK and takes the first 8 chars (validator default
+    # per TEUTONIC_COLDKEY_PREFIX_LEN env var; we lock to 8 for stability).
+    if args.coldkey_prefix is None:
+        args.coldkey_prefix = derive_coldkey_prefix(args.wallet_name)
+        log.info("auto-derived coldkey prefix: %s (from wallet=%s)",
+                 args.coldkey_prefix, args.wallet_name)
 
     dry = not args.go
 
@@ -351,7 +381,29 @@ def main() -> int:
         log.warning("falling back to seed repo default %s (dashboard not "
                     "consulted or returned no king)", SEED_REPO_DEFAULT)
 
-    challenger_repo = f"{args.hf_user}/Teutonic-III-{args.suffix}"
+    # Repo name embeds the coldkey prefix in the basename to satisfy the
+    # validator's coldkey-required gate (a36e71d, 2026-04-28). Pattern:
+    #   {hf_user}/Teutonic-VIII-{coldkey_prefix}-{suffix}
+    # which both matches REPO_PATTERN and contains the prefix substring
+    # (case-insensitive) for the anti-impersonation check.
+    challenger_repo = f"{args.hf_user}/Teutonic-VIII-{args.coldkey_prefix}-{args.suffix}"
+    import re as _re
+    _REPO_PATTERN = _re.compile(r"^[^/]+/Teutonic-VIII-.+$")
+    if not _REPO_PATTERN.match(challenger_repo):
+        raise RuntimeError(
+            f"repo name {challenger_repo!r} doesn't match REPO_PATTERN "
+            f"^[^/]+/Teutonic-VIII-.+$"
+        )
+    if args.coldkey_prefix.lower() not in challenger_repo.lower():
+        raise RuntimeError(
+            f"repo name {challenger_repo!r} missing coldkey prefix "
+            f"{args.coldkey_prefix!r} (validator a36e71d requires substring presence)"
+        )
+    if len(challenger_repo) > 96:
+        raise RuntimeError(
+            f"repo name {challenger_repo!r} exceeds HF 96-char limit "
+            f"({len(challenger_repo)} chars)"
+        )
 
     log.info("=" * 66)
     log.info("%-20s %s", "MODE", "DRY RUN" if dry else "LIVE — WILL PUSH")

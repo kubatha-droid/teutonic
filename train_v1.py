@@ -1,5 +1,5 @@
 """
-Production training entry point for Teutonic Subnet 3 (Teutonic-III).
+Production training entry point for Teutonic Subnet 3 (Teutonic-VIII).
 
 Pipeline:
   Playlist (seed=42, target=150B tokens, excluded eval shards)
@@ -181,7 +181,7 @@ DEFAULTS = {
     "keep_last_n_submissions": 10,
     # model — Teutonic-III seed king (HF repo id or local path both accepted
     # by AutoModelForCausalLM.from_pretrained).
-    "king_dir": "unconst/Teutonic-III",
+    "king_dir": "unconst/Teutonic-VIII",
     # paths
     "shard_cache_dir": "~/teutonic/shard_cache",
     "eval_shards_config": "~/teutonic/eval_shards.json",
@@ -228,45 +228,67 @@ def setup_logging() -> None:
     )
 
 
-# Teutonic-III architecture invariants — these values must match the
-# validator's config check. Mismatch means you've loaded the wrong model
-# or the upstream config drifted; halt training.
-TEUTONIC_III_CONFIG = {
-    "vocab_size": 262144,
-    "hidden_size": 2304,
-    "num_hidden_layers": 18,
-    "num_attention_heads": 8,
-    "num_key_value_heads": 4,
-    "head_dim": 256,
-    "intermediate_size": 9216,
-    "model_type": "gemma4_text",
+# Per-arch invariants that the model's loaded config must satisfy. Used by
+# assert_arch_config() to halt training before the loop if the king config
+# doesn't match the family we're running. Step 14c will layer the full
+# 8-key validator-gate-match check on top, sourced from the king's actual
+# loaded config rather than these hardcoded fragments.
+ARCH_INVARIANTS: dict[str, dict[str, object]] = {
+    "qwen3": {
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "tie_word_embeddings": True,
+    },
+    "gemma3": {
+        "architectures": ["Gemma4ForCausalLM"],
+        "model_type": "gemma4_text",
+        "tie_word_embeddings": True,
+    },
 }
-TEUTONIC_III_ARCHITECTURES = ["Gemma4ForCausalLM"]
 
 
-def assert_teutonic_iii_config(cfg, rank: int) -> None:
-    """Halt if the loaded config isn't Teutonic-III. The validator rejects
-    submissions whose `vocab_size/hidden_size/num_hidden_layers/
-    num_attention_heads/num_key_value_heads/head_dim/intermediate_size/
-    model_type` don't match the king's, and requires
-    `architectures == ['Gemma4ForCausalLM']`."""
+def detect_arch_family(cfg) -> str:
+    """Return supported arch family for a given HF config: 'qwen3' or 'gemma3'.
+
+    Raises RuntimeError on unsupported model_type."""
+    mt = getattr(cfg, "model_type", "") or ""
+    if mt.startswith("qwen3"):
+        return "qwen3"
+    if "gemma" in mt:
+        return "gemma3"
+    raise RuntimeError(
+        f"unsupported model_type {mt!r}; expected qwen3 or gemma family"
+    )
+
+
+def assert_arch_config(cfg, rank: int) -> None:
+    """Halt if the loaded config doesn't match a supported arch family's
+    invariants (architectures, model_type, tie_word_embeddings). The full
+    validator-gate-match check (8 keys against king's actual config) is
+    layered in Step 14c as a separate function."""
+    family = detect_arch_family(cfg)
+    inv = ARCH_INVARIANTS[family]
     mismatches = []
-    for key, expected in TEUTONIC_III_CONFIG.items():
-        actual = getattr(cfg, key, None)
-        if actual != expected:
-            mismatches.append(f"{key}: expected {expected}, got {actual}")
-    actual_arch = getattr(cfg, "architectures", None)
-    if actual_arch != TEUTONIC_III_ARCHITECTURES:
-        mismatches.append(
-            f"architectures: expected {TEUTONIC_III_ARCHITECTURES}, got {actual_arch}"
-        )
+    for k, expected in inv.items():
+        actual = getattr(cfg, k, None)
+        if isinstance(expected, list):
+            actual_list = list(actual) if actual else []
+            if actual_list != expected:
+                mismatches.append((k, actual_list, expected))
+        else:
+            if actual != expected:
+                mismatches.append((k, actual, expected))
     if mismatches:
+        if rank == 0:
+            for k, actual, expected in mismatches:
+                print(f"ARCH MISMATCH: {k}: got={actual!r} expected={expected!r}",
+                      flush=True)
         raise RuntimeError(
-            "Teutonic-III config mismatch:\n  " + "\n  ".join(mismatches)
-            + "\nAborting — training on a non-conforming architecture would "
-            "produce submissions the validator silently rejects."
+            f"config doesn't match {family} arch invariants "
+            f"({len(mismatches)} mismatches). Training would produce submissions "
+            f"the validator silently rejects."
         )
-    log(rank, "architecture: Teutonic-III config asserted OK")
+    log(rank, f"arch check: PASS (family={family})")
 
 
 def setup_distributed(device_kind: str):
@@ -298,29 +320,46 @@ def log(rank: int, msg: str) -> None:
         print(msg, flush=True)
 
 
+def apply_liger_to_model(cfg, **kwargs) -> str:
+    """Dispatch Liger kernel application based on architecture family.
+
+    Returns the family string for caller logging."""
+    family = detect_arch_family(cfg)
+    if family == "qwen3":
+        from liger_kernel.transformers import apply_liger_kernel_to_qwen3
+        apply_liger_kernel_to_qwen3(**kwargs)
+    elif family == "gemma3":
+        from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
+        apply_liger_kernel_to_gemma3_text(**kwargs)
+    else:
+        raise RuntimeError(f"no Liger dispatch for arch family {family!r}")
+    return family
+
+
 def build_model(args, rank: int, local_rank: int, device: torch.device):
     """Load model, apply Liger (CUDA), wrap in DDP, then compile.
 
     Wrap order — Liger (in place) -> DDP -> compile — is what
-    checkpoint.unwrap_model expects. Do not reorder."""
+    checkpoint.unwrap_model expects. Do not reorder.
+
+    Liger is now applied AFTER cfg load so the dispatch can pick the right
+    family (qwen3 / gemma3) based on the king's model_type."""
     is_cuda = device.type == "cuda"
 
+    cfg = AutoConfig.from_pretrained(os.path.expanduser(args.king_dir))
+    cfg.use_cache = False
+    assert_arch_config(cfg, rank)
+
     if args.use_liger and is_cuda:
-        # Liger support for Gemma4 is uncertain at the time of writing.
-        # Default is OFF; enabling is explicit opt-in via --use-liger.
-        from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
-        apply_liger_kernel_to_gemma3_text(
+        family = apply_liger_to_model(
+            cfg,
             rope=True, rms_norm=True, geglu=True,
             cross_entropy=False,
             fused_linear_cross_entropy=True,
         )
-        log(rank, "Applied Liger patches (NOTE: Gemma4 support unverified)")
+        log(rank, f"Applied Liger patches (family={family})")
     elif args.use_liger and not is_cuda:
         log(rank, "Liger skipped (CPU mode)")
-
-    cfg = AutoConfig.from_pretrained(os.path.expanduser(args.king_dir))
-    cfg.use_cache = False
-    assert_teutonic_iii_config(cfg, rank)
 
     dtype = torch.bfloat16 if is_cuda else torch.float32
     attn_impl = args.attn_impl
@@ -1246,7 +1285,9 @@ def main():
                         "submission with a sibling .PINNED marker is kept "
                         "regardless of rolling window position.")
 
-    # Stack toggles — Teutonic-III defaults Liger OFF + compile OFF + sdpa.
+    # Stack toggles — Teutonic-VIII (Qwen3) defaults: Liger ON + compile ON.
+    # Qwen3 has clean Liger support (apply_liger_kernel_to_qwen3 verified
+    # available in liger-kernel 0.7.0); FA2 is the sweet spot for head_dim=128.
     # Liger support for Gemma4 is unverified; FA2 may not compile cleanly
     # against Gemma4 in every flash-attn build; sdpa is the eval-server's
     # known-good path.
@@ -1254,7 +1295,7 @@ def main():
     p.add_argument("--no-liger", dest="use_liger", action="store_false")
     p.add_argument("--use-compile", dest="use_compile", action="store_true")
     p.add_argument("--no-compile", dest="use_compile", action="store_false")
-    p.set_defaults(use_liger=False, use_compile=False)
+    p.set_defaults(use_liger=True, use_compile=True)
     p.add_argument("--attn-impl", default="sdpa",
                    choices=["flash_attention_2", "sdpa", "eager"])
 

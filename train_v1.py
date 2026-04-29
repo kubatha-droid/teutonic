@@ -218,6 +218,48 @@ def detect_arch_family(cfg) -> str:
     )
 
 
+# Validator gate-match keys: validator commit a36e71d enforces strict equality
+# on these 8 config fields between submitted model and current king. Mismatch
+# means immediate disqualification — assert before training to fail fast.
+GATE_KEYS: tuple[str, ...] = (
+    "vocab_size",
+    "hidden_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "intermediate_size",
+    "model_type",
+)
+
+
+def assert_validator_gate_match(our_cfg, king_cfg, rank: int) -> None:
+    """Halt training if our model config diverges from king config on any
+    validator gate key. Validator (commit a36e71d) requires strict equality
+    on these 8 fields; mismatch causes silent disqualification. Better to
+    fail loudly at training start than waste hours producing an unscorable
+    checkpoint.
+    """
+    mismatches = []
+    for k in GATE_KEYS:
+        ours = getattr(our_cfg, k, None)
+        kings = getattr(king_cfg, k, None)
+        if ours != kings:
+            mismatches.append((k, ours, kings))
+    if mismatches:
+        if rank == 0:
+            print("VALIDATOR GATE MISMATCH — submission would be rejected:", flush=True)
+            for k, ours, kings in mismatches:
+                print(f"  {k}: ours={ours!r} king={kings!r}", flush=True)
+        raise RuntimeError(
+            f"validator gate-match failed on {len(mismatches)} key(s); "
+            f"refusing to start training that would produce unscorable submission"
+        )
+    if rank == 0:
+        print(f"validator gate-match: PASS ({len(GATE_KEYS)} keys aligned with king)",
+              flush=True)
+
+
 def assert_arch_config(cfg, rank: int) -> None:
     """Halt if the loaded config doesn't match a supported arch family's
     invariants (architectures, model_type, tie_word_embeddings). The full
@@ -331,6 +373,19 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
         attn_implementation=attn_impl,
     ).to(device)
     model.train()
+
+    # Step 14c: validator gate-match assertion. Re-load king's config from
+    # disk and assert our model.config matches on all 8 validator gate keys.
+    # Even though our `cfg` above was loaded from the same king_dir, the
+    # re-load here defends against:
+    #   (a) post-load config mutation (cfg.use_cache = False above is one;
+    #       any future tweak in this build path would silently drift),
+    #   (b) the resume-from-checkpoint case where model.config came from
+    #       disk and may predate a king rotation.
+    # Sourced empirically from king_dir so the assertion auto-tracks any
+    # within-family king change (Qwen3 -> Qwen3 with new hyperparams).
+    king_cfg = AutoConfig.from_pretrained(os.path.expanduser(args.king_dir))
+    assert_validator_gate_match(model.config, king_cfg, rank)
 
     # Gradient checkpointing (opt-in via --gradient-checkpointing).
     # Trades ~20-30% compute for ~50% activation memory savings. Default OFF

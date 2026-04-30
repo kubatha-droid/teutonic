@@ -62,6 +62,7 @@ Generated: 2026-04-30 (close of Step 18).
 - **bf16 softmax, no fp32 upcast**. Source citations: `eval_torch.py:422` (logits.softmax), `:464`, `:468` (paired-eval reduction).
 - Our offline eval mirrors this byte-for-byte. No interpretation: same dtype, same accumulation order, same kernel.
 - **0.015 LCB buffer** absorbs micro-divergence vs validator's 0.01 threshold. Threshold is the "candidate-ready trigger" surfacing to operator, not autonomous-submit decision.
+- **Window count locked at N=10,000**. Source: `validator.py:41` `EVAL_N = 10_000`. Eval-runner caller MUST pass `len(token_batches) == 10_000` to `eval_gate.tier2_full_eval` so our offline LCB matches the validator's online LCB byte-for-byte. Passing 20K (the early prep-cycle assumption, since corrected) would yield tighter offline LCB than validator's, leading to false-positive candidate qualifications. `eval_gate.LOCKED_VALIDATOR_EVAL_N` is the module-level constant; `tier2_full_eval` emits a warning when N differs (does not raise — tests legitimately use smaller N for speed).
 
 ### Stack
 - **FA2** v2.8.3 (Qwen3 head_dim=128 sweet spot)

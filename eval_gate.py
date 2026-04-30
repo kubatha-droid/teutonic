@@ -11,7 +11,13 @@ validator's run_bootstrap_test exactly. Per the audit:
     Validator           Source citation             Verdict
     ----------------    -------------------------   ----------------
     Window length       eval_torch.py:1086 (param)  matches: 2048 default
-    Sample count        eval_torch.py:1097          matches: eval_n capped at n_tokens // seq_len; SN3 locks 20K
+    Sample count        validator.py:41             LOCKED N=10000 (validator EVAL_N=10000).
+                                                    Eval-runner caller MUST pass token_batches with
+                                                    N == LOCKED_VALIDATOR_EVAL_N to match validator's
+                                                    online LCB byte-for-byte. Passing 20K would yield
+                                                    tighter offline LCB than validator's, causing
+                                                    false-positive candidate qualifications. tier2_
+                                                    full_eval logs a warning when N differs.
     Sampling            eval_torch.py:1102-1108     matches: blake2b(seed_str, 8) -> PCG64 -> choice(N, no replace)
     BOS handling        eval_torch.py:438-475       matches: NO BOS prepend (labels = input_ids[:, i+1:end+1])
     Softmax precision   eval_torch.py:422,464,468   DIVERGENCE: validator computes in bf16 (no .float() upcast).
@@ -75,6 +81,14 @@ LM_HEAD_TRANSIENT_BUDGET_BYTES: int = B200_USABLE_VRAM_BYTES // 2  # ~89 GB
 # Default vocab for VIII (Gemma-3-1b-it tokenizer retained for Hippius
 # v2 corpus reuse; verified 2026-04-30 against unconst/Teutonic-VIII).
 VIII_VOCAB_SIZE: int = 262144
+
+# Validator's locked window count for paired-eval. Source: validator.py:41
+# `EVAL_N = 10_000`. Eval-runner caller MUST pass token_batches with
+# `len(token_batches) == LOCKED_VALIDATOR_EVAL_N` so our offline LCB
+# matches the validator's online LCB byte-for-byte. tier2_full_eval emits
+# a warning when N differs (does NOT raise; tests legitimately use
+# smaller batches for fast unit testing).
+LOCKED_VALIDATOR_EVAL_N: int = 10_000
 
 
 def estimate_peak_lm_head_memory_bytes(
@@ -260,6 +274,17 @@ def tier2_full_eval(
     no fp32 upcast). Tests inject a stub paired_loss_fn returning
     synthetic loss arrays.
     """
+    n = len(token_batches)
+    if n != LOCKED_VALIDATOR_EVAL_N:
+        log.warning(
+            "tier2_full_eval: N=%d does not match LOCKED_VALIDATOR_EVAL_N=%d "
+            "(validator.py:41 EVAL_N). Offline LCB will diverge from "
+            "validator's online LCB. If you are the eval-runner caller in "
+            "production, this WILL cause false-positive candidate "
+            "qualifications -- pass exactly %d windows.",
+            n, LOCKED_VALIDATOR_EVAL_N, LOCKED_VALIDATOR_EVAL_N,
+        )
+
     if paired_loss_fn is None:
         from eval_torch import compute_paired_multi_gpu
         paired_loss_fn = compute_paired_multi_gpu

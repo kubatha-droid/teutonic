@@ -206,15 +206,23 @@ Deferred per Step 14a hardening (low risk; standard fields are bounded). **Audit
 
 ## 7. Run-launch readiness checklist
 
+### Production box prep (required at launch)
+
 - [ ] B300 bench results reviewed (or B200-only decision documented)
 - [ ] 2×B200 smoke test passed (training loop runs, all subsystems initialize, submission path exercised end-to-end via mock)
-- [ ] R2 credentials staged in `/etc/teutonic-r2-creds` (or wherever the production driver expects)
+- [ ] R2 credentials staged for our R2 bucket (checkpoints + submissions archive + logs destination)
 - [ ] HF account (`taoism99`) authenticated via `huggingface-cli login` on production box
-- [ ] Bittensor wallets unlocked (subnet3 hotkey password cached or provided)
 - [ ] Hippius shards verified accessible from production box via UNSIGNED public read
-- [ ] At least 0.5 TAO available in subnet3 coldkey for first submission
-- [ ] Production box configured with `/persistent/teutonic_run/` directory writable
+- [ ] Production box `/persistent/teutonic_run/` directory writable + signal-files directory exists
 - [ ] Production launch command documented and validated via `--dry-run`
+
+### NOT required at launch (deferred until first qualifying candidate emerges)
+
+- [ ] TAO funding in coldkey
+- [ ] Hotkey registration on subnet 3
+- [ ] Bittensor wallet password caching
+
+**Rationale**: under the multi-candidate-stockpile strategy with operator-on-demand hotkey provisioning, no submission attempt happens until the operator registers a fresh hotkey AND signals `HOTKEY_READY`. The training loop runs without any wallet state. When a candidate worth submitting emerges, operator funds TAO into the `subnet3b` coldkey, registers a hotkey on subnet 3 (or asks Claude Code to do it), then signals `HOTKEY_READY` with the `wallet:hotkey` identifier. This is the operator's job at submission time, not at launch time.
 
 ---
 

@@ -116,9 +116,11 @@ def test_viii_config_round_trip():
     assert cfg["optimizer"]["fused"] is False, \
         "AdamW fused=True corrupts tied embeddings — must stay False"
 
-    # Batch
-    assert cfg["batch"]["micro_batch"] == 2
-    assert cfg["batch"]["grad_accum"] == 8
+    # Batch -- locked from 4xB200 smoke sweep 2026-04-30 (commit 571d2d4):
+    # mb=6/accum=3 wins +15.6% throughput vs mb=4/accum=4 with safe
+    # 50 GB peak-memory headroom on the 178 GB B200 variant.
+    assert cfg["batch"]["micro_batch"] == 6
+    assert cfg["batch"]["grad_accum"] == 3
     assert cfg["batch"]["seq_len"] == 2048
 
     # Attention stack: FA2 + Liger + compile (Qwen3 head_dim=128 sweet spot)
@@ -132,7 +134,7 @@ def test_viii_config_round_trip():
 
     # Durability: R2 enabled, fastest settings
     assert cfg["durability"]["r2"]["enabled"] is True
-    assert cfg["durability"]["r2"]["bucket"] == "teutonic"
+    assert cfg["durability"]["r2"]["bucket"] == "teutonic3"
     assert cfg["durability"]["r2"]["upload_concurrency"] == 16
 
     # Hardware overrides: sm_100 (B200) verified end-to-end

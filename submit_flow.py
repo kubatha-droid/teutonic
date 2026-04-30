@@ -135,10 +135,32 @@ log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Validator constant — verified against validator.py:833,1017
+# Hippius constants — corrected per 16c follow-up audit (2026-04-30)
 # ---------------------------------------------------------------------------
+#
+# Original 16c audit pointed at validator.py:833 ("state/seen_hotkeys.json"
+# in unconst's private R2 bucket). That was Run-1 infrastructure and is
+# irrelevant to our run.
+#
+# Corrected source: Hippius dashboard.json's `history` list. Empirical
+# probe of s3.hippius.com/teutonic-sn3/ (2026-04-30) confirmed:
+#   - dashboard.json: HTTP 200, contains history[].hotkey
+#   - state/seen_hotkeys.json: HTTP 404
+#   - state/seen.json, seen.json, validator/seen.json, etc.: all 404
+#
+# validator.py:1471 is the ONLY put_dashboard call; validator.py:321 is
+# the ONLY _hippius.put_object call. dashboard.json is the entire public
+# state surface. The seen-set is derived from history[].hotkey.
 
-VALIDATOR_SEEN_KEY: str = "state/seen_hotkeys.json"
+HIPPIUS_DASHBOARD_URL: str = "https://s3.hippius.com/teutonic-sn3/dashboard.json"
+HIPPIUS_DASHBOARD_KEY: str = "dashboard.json"  # bucket-relative key
+
+# Backwards-compat alias for callers that haven't migrated. Tests still
+# exercise parse_seen_from_dashboard directly; this constant is retained
+# only so that an external caller importing the old name doesn't break.
+# It now points at the corrected URL string for any caller that uses it
+# as a logical "where is the seen-set" identifier.
+VALIDATOR_SEEN_KEY: str = HIPPIUS_DASHBOARD_KEY
 
 
 # ---------------------------------------------------------------------------
@@ -157,15 +179,38 @@ class SubmitWedgedError(RuntimeError):
 # Seen-set helpers
 # ---------------------------------------------------------------------------
 
-def parse_seen_payload(raw: bytes | str | dict) -> Optional[set[str]]:
-    """Parse a seen-set blob into a set of hotkey ss58 strings.
+def parse_seen_from_dashboard(raw: bytes | str | dict) -> Optional[set[str]]:
+    """Extract the seen-set from a Hippius dashboard.json payload.
 
-    Returns None on any unexpected schema (missing 'hotkeys', wrong
-    types, malformed JSON). Caller treats None as 'unreachable / can't
-    trust the contents'.
+    Per the 16c follow-up audit (2026-04-30), the seen-set authoritative
+    source is dashboard.json's `history` list — each item has a `hotkey`
+    field. Hotkeys that appear in history have already been processed
+    by the validator this cycle.
 
-    Validator format (validator.py:1017-1019):
-        {"hotkeys": [<sorted ss58 strings>...], "updated_at": <ts>}
+    Schema (verified empirically against
+    https://s3.hippius.com/teutonic-sn3/dashboard.json):
+        {
+          "history": [
+            {"hotkey": "<ss58>", "challenger_repo": "...",
+             "accepted": bool, "verdict": "...", "mu_hat": float,
+             "lcb": float, ...},
+            ...
+          ],
+          "king": {"hotkey": "<ss58>", ...},
+          "score_window": {"accepted_by_hotkey": {<ss58>: ...}, ...},
+          ...
+        }
+
+    Returns None on any unexpected schema (malformed JSON, missing
+    history, wrong types). Caller treats None as 'unreachable /
+    can't trust the contents'.
+
+    Strategy: union of hotkeys from
+      - dashboard["history"][].hotkey (primary source — every recorded
+        challenger eval this cycle)
+      - dashboard["score_window"]["accepted_by_hotkey"] keys (defensive;
+        currently empty when probed, but populated if accepted-but-not-
+        yet-historised hotkeys exist mid-flush)
     """
     import json
     try:
@@ -176,16 +221,40 @@ def parse_seen_payload(raw: bytes | str | dict) -> Optional[set[str]]:
         else:
             data = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as e:
-        log.warning("seen-set parse failed: %s", e)
+        log.warning("dashboard parse failed: %s", e)
         return None
     if not isinstance(data, dict):
         return None
-    hotkeys = data.get("hotkeys")
-    if not isinstance(hotkeys, list):
+    history = data.get("history")
+    if not isinstance(history, list):
         return None
-    if not all(isinstance(h, str) for h in hotkeys):
-        return None
-    return set(hotkeys)
+
+    seen: set[str] = set()
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        hk = item.get("hotkey")
+        if isinstance(hk, str):
+            seen.add(hk)
+
+    # Defensive union with score_window.accepted_by_hotkey if present.
+    sw = data.get("score_window")
+    if isinstance(sw, dict):
+        abh = sw.get("accepted_by_hotkey")
+        if isinstance(abh, dict):
+            for hk in abh:
+                if isinstance(hk, str):
+                    seen.add(hk)
+
+    return seen
+
+
+# Backwards-compat alias. Old callers (and tests we haven't migrated
+# yet) imported parse_seen_payload expecting the {"hotkeys": [...]}
+# format from the deprecated unconst-R2 source. The corrective audit
+# routes through dashboard.json instead, so this alias points at the
+# new parser for any external caller still using the old name.
+parse_seen_payload = parse_seen_from_dashboard
 
 
 def is_hotkey_burned(

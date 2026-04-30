@@ -28,11 +28,14 @@ if str(_TEUTONIC) not in sys.path:
 
 import submit_flow
 from submit_flow import (
+    HIPPIUS_DASHBOARD_KEY,
+    HIPPIUS_DASHBOARD_URL,
     SubmitResult,
     SubmitWedgedError,
-    VALIDATOR_SEEN_KEY,
+    VALIDATOR_SEEN_KEY,  # backwards-compat alias for HIPPIUS_DASHBOARD_KEY
     is_hotkey_burned,
-    parse_seen_payload,
+    parse_seen_from_dashboard,
+    parse_seen_payload,  # backwards-compat alias for parse_seen_from_dashboard
     restore_submit_in_flight,
     run_submit_flow,
 )
@@ -86,41 +89,116 @@ def _bring_to_submission_in_flight(coordinator):
 
 
 # ---------------------------------------------------------------------------
-# parse_seen_payload edge cases
+# parse_seen_from_dashboard — the corrected dashboard.json schema parser
 # ---------------------------------------------------------------------------
+#
+# Schema verified empirically against
+# https://s3.hippius.com/teutonic-sn3/dashboard.json (2026-04-30):
+# the seen-set is the union of dashboard["history"][].hotkey and
+# dashboard["score_window"]["accepted_by_hotkey"] keys.
 
-def test_parse_seen_payload_valid_dict():
-    s = parse_seen_payload({"hotkeys": [HOTKEY_OURS, HOTKEY_OTHER],
-                             "updated_at": 12345})
+def _make_dashboard(history_hotkeys=(), accepted_by_hotkey=None, **extra):
+    """Build a dashboard.json-shaped payload for tests."""
+    payload = {
+        "updated_at": "2026-04-30T01:45:51.541453+00:00",
+        "history": [
+            {"challenge_id": f"eval-{i:04d}", "hotkey": h,
+             "challenger_repo": f"acct/Teutonic-VIII-r{i}",
+             "accepted": False, "verdict": "king",
+             "mu_hat": 0.0, "lcb": -0.01}
+            for i, h in enumerate(history_hotkeys)
+        ],
+        "score_window": {
+            "window_id": "window-0001",
+            "accepted_by_hotkey": dict(accepted_by_hotkey or {}),
+        },
+    }
+    payload.update(extra)
+    return payload
+
+
+def test_parse_seen_from_dashboard_extracts_history_hotkeys():
+    s = parse_seen_from_dashboard(_make_dashboard(
+        history_hotkeys=[HOTKEY_OURS, HOTKEY_OTHER]))
     assert s == {HOTKEY_OURS, HOTKEY_OTHER}
 
 
-def test_parse_seen_payload_valid_bytes():
-    raw = json.dumps({"hotkeys": [HOTKEY_OURS]}).encode()
-    assert parse_seen_payload(raw) == {HOTKEY_OURS}
+def test_parse_seen_from_dashboard_unions_accepted_by_hotkey():
+    """Defensive: hotkeys present in score_window.accepted_by_hotkey
+    but not yet in history (mid-flush race) are still treated as seen."""
+    s = parse_seen_from_dashboard(_make_dashboard(
+        history_hotkeys=[HOTKEY_OURS],
+        accepted_by_hotkey={HOTKEY_OTHER: {"window_score": 0.05}},
+    ))
+    assert s == {HOTKEY_OURS, HOTKEY_OTHER}
 
 
-def test_parse_seen_payload_invalid_json_returns_none():
-    assert parse_seen_payload(b"not-json") is None
-    assert parse_seen_payload(b"\xff\xfe\x00") is None
+def test_parse_seen_from_dashboard_valid_bytes():
+    raw = json.dumps(_make_dashboard(history_hotkeys=[HOTKEY_OURS])).encode()
+    assert parse_seen_from_dashboard(raw) == {HOTKEY_OURS}
 
 
-def test_parse_seen_payload_missing_hotkeys_key_returns_none():
-    assert parse_seen_payload({"other_key": []}) is None
+def test_parse_seen_from_dashboard_invalid_json_returns_none():
+    assert parse_seen_from_dashboard(b"not-json") is None
+    assert parse_seen_from_dashboard(b"\xff\xfe\x00") is None
 
 
-def test_parse_seen_payload_wrong_types_return_none():
-    # hotkeys is not a list
-    assert parse_seen_payload({"hotkeys": "AKIA..."}) is None
-    # hotkeys contains non-strings
-    assert parse_seen_payload({"hotkeys": [1, 2, 3]}) is None
+def test_parse_seen_from_dashboard_missing_history_returns_none():
+    assert parse_seen_from_dashboard({"king": {}, "queue": []}) is None
+
+
+def test_parse_seen_from_dashboard_wrong_types_return_none():
+    # history is not a list
+    assert parse_seen_from_dashboard({"history": "not-a-list"}) is None
     # top-level is not a dict
-    assert parse_seen_payload([HOTKEY_OURS]) is None
+    assert parse_seen_from_dashboard([{"hotkey": HOTKEY_OURS}]) is None
 
 
-def test_validator_seen_key_matches_audit():
-    """The constant must match what the validator writes (validator.py:1017)."""
-    assert VALIDATOR_SEEN_KEY == "state/seen_hotkeys.json"
+def test_parse_seen_from_dashboard_skips_malformed_history_items():
+    """Items missing `hotkey` or with non-string hotkey are skipped,
+    not failed-on. Robustness: a partial schema bug shouldn't fail-closed
+    the entire seen check."""
+    payload = {
+        "history": [
+            {"hotkey": HOTKEY_OURS, "accepted": True},
+            {"no_hotkey_field": "oops"},
+            {"hotkey": 12345},  # non-string
+            {"hotkey": HOTKEY_OTHER, "accepted": False},
+        ],
+    }
+    assert parse_seen_from_dashboard(payload) == {HOTKEY_OURS, HOTKEY_OTHER}
+
+
+def test_parse_seen_from_dashboard_empty_history_is_empty_set():
+    """Empty history is a valid 'no submissions yet this cycle' state."""
+    assert parse_seen_from_dashboard(_make_dashboard()) == set()
+
+
+def test_parse_seen_payload_alias_works():
+    """Backwards-compat alias for parse_seen_from_dashboard. Tests that
+    don't migrate to the new name still pass."""
+    s = parse_seen_payload(_make_dashboard(history_hotkeys=[HOTKEY_OURS]))
+    assert s == {HOTKEY_OURS}
+
+
+def test_hippius_dashboard_constants_match_audit():
+    """Must match the empirically-confirmed Hippius public source.
+
+    Per the 16c follow-up audit (2026-04-30):
+      - The validator publishes dashboard.json (and only dashboard.json)
+        to the public Hippius bucket via put_dashboard at validator.py:1471.
+      - All alternate paths (state/*, king/*) returned 404 NoSuchKey.
+      - The seen-set is reconstructed from dashboard["history"][].hotkey
+        and unioned with score_window.accepted_by_hotkey keys.
+    VALIDATOR_SEEN_KEY is retained as a backwards-compat alias pointing at
+    the new dashboard key, since this is the authoritative seen-set source
+    we now read.
+    """
+    assert HIPPIUS_DASHBOARD_KEY == "dashboard.json"
+    assert HIPPIUS_DASHBOARD_URL == (
+        "https://s3.hippius.com/teutonic-sn3/dashboard.json"
+    )
+    assert VALIDATOR_SEEN_KEY == HIPPIUS_DASHBOARD_KEY
 
 
 # ---------------------------------------------------------------------------

@@ -286,6 +286,65 @@ For Run 2 prep: integrate the eval-runner during the prep cycle (off the trainin
 
 ---
 
+## 10. Run 1 Manual Workflow (2026-04-30 launch)
+
+Run 1 operates under **de-facto manual mode** for swap decisions. After the upstream-protocol audit and Phase 1 swap-decision wiring audit (both 2026-04-30), the swap mechanism was confirmed dormant:
+
+- **King watcher subprocess**: NOT spawned in `train_v1` (Step 17b deferred; production launch passes `watchers=None` to `driver.startup`).
+- **`NEW_KING_DETECTED` events**: not fired during this run (no watcher polling Hippius).
+- **`run_swap_decision`**: never called (zero call sites in `driver.py` / `train_v1.py`).
+- **Anti-FT defense (`assert_king_trainable`)**: code exists in `swap_decision.py` but is dormant — only invoked from inside `run_swap_decision`.
+- **Operator signals** (`APPROVE_SWAP` / `REJECT_SWAP`): ignored — no flow reads them because the swap-decision flow is never entered.
+- **Training proceeds from the chosen seed** (iris-999 for Run 1 fine-tune as of 2026-04-30 16:17 UTC restart) for the full token horizon regardless of chain-king changes.
+
+Coordinator stays in `training` state for the entire run (single `INITIALIZED` event in history, no `NEW_KING_DETECTED`).
+
+### Operator workflow during the run
+
+1. **Monitor chain king externally** via Hippius dashboard.json:
+   ```bash
+   curl https://s3.hippius.com/teutonic-sn3/dashboard.json | jq '.king'
+   ```
+
+2. **If a new king appears, manually inspect**:
+   - HF config (architectures, vocab_size, tie_word_embeddings)
+   - Weight norm via `eval_candidate.py` spot-check (or `AutoModel` + `tensor.abs().mean()`)
+   - Trainability: if max-layer weight-norm > 100× median, treat as untrainable sniper918-class.
+
+3. **Decision tree if new king is genuinely better**:
+   - Run progress < 30% AND new-king NLL < our-trajectory projection: **consider mid-run restart from new king**.
+   - Run progress 30-70%: case-by-case operator judgment.
+   - Run progress > 70%: **continue**; sunk cost dominates.
+
+4. **Mid-run restart procedure**:
+   - `touch /persistent/teutonic_run/signals/REQUEST_STOP` for graceful shutdown (caveat: see latent bug below).
+   - Relaunch with new `--king-repo` and `--king-revision`.
+   - Adjusted schedule (shorter total tokens proportional to remaining budget).
+
+5. **Eval new king** with `eval_candidate.py` before accepting it as paired-eval reference.
+
+### Run 2 prep-cycle items (deferred from Run 1)
+
+- **`KingWatcher` class** for autonomous king-change detection.
+- **`run_swap_decision` wiring** into `NEW_KING_DETECTED` event handler.
+- **`SWAP_PROPOSED` state + event** for operator-asked-not-auto-decided behavior (current FSM has only `SWAP_APPROVED` / `SWAP_REJECTED`, both produced by `run_swap_decision`'s auto-compute path).
+- **MORNING_REVIEW.md surfacing of swap proposals** (no `swap` references in `morning_review.py`).
+- **Anti-FT defense enabled in live decision path** (currently latent code in `swap_decision.assert_king_trainable`).
+
+### Latent bug discovered during 2026-04-30 16:00 restart
+
+`REQUEST_STOP` is observed only on rank 0 in `train_v1.py` (per Step 17b's driver-hook wiring). Rank 0 breaks the loop and enters `save_checkpoint`'s `dist.all_gather_object` collective, while ranks 1-7 continue into the next training step. The ranks deadlock at different collectives (rank 0 in CPU `all_gather_object`, ranks 1-7 in DDP gradient all-reduce). Manifested as: shutdown hangs indefinitely, force-`SIGKILL` is the only recovery.
+
+**Workaround for Run 1**: avoid `REQUEST_STOP` mid-run; use `SIGTERM` to torchrun PID directly, OR plan restart at natural cadence boundaries where rank 0 breaking the loop coincides with all ranks already exiting.
+
+**Fix shape (Run 2 prep)**: drop the `if rank == 0` guard around the `ctx.stop_requested` check, OR have rank 0 broadcast a stop tensor that all ranks collectively observe before any rank exits the loop. Either way, all 8 ranks must exit at the same iteration boundary.
+
+### Why deferred
+
+3-5 hour integration on a running production carries more risk than the upside, given expected king-change frequency in NLL ~2.4 territory is low (1-3 changes over 35B run). Operator-asked behavior is achieved by absence-of-mechanism (no watcher → no auto-swap). Active protections (anti-FT, sniper918 detection) are not needed during Run 1 because operator manually inspects any new king before accepting it as a paired-eval reference.
+
+---
+
 ## Architecture diagram (text)
 
 ```

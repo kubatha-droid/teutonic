@@ -91,6 +91,11 @@ from checkpoint import (
     save_checkpoint,
     save_submission_checkpoint,
 )
+# Step 17 integration. driver.py owns the orchestration of the prep-cycle
+# subsystems (coordinator FSM, watchers, candidate pool, R2 background
+# uploader, operator gates). train_v1 calls driver entry points at the
+# cadence sites; the hot training-loop body is unchanged.
+import driver
 torch._dynamo.config.capture_scalar_outputs = True
 
 
@@ -550,7 +555,23 @@ def assert_no_forbidden_tokens(ids: torch.Tensor, rank: int, device: torch.devic
 # Training
 # ==========================================================================
 
-def train(args):
+def _unimplemented_callable(name: str):
+    """Stub callable that raises NotImplementedError when invoked. Used
+    for driver.handle_full_checkpoint's re-eval path: pending_reval can
+    only be set when an eval-side process feeds candidates into the
+    pool (not yet wired in train_v1's loop), so these stubs are
+    unreachable from the training loop. If they ever fire, the message
+    points at the next integration step."""
+    def _stub(*args, **kwargs):
+        raise NotImplementedError(
+            f"{name}: candidate re-eval at full-checkpoint not yet wired "
+            f"into train_v1; an eval-side process must feed candidates to "
+            f"the pool before this path is exercised. See driver.py docs."
+        )
+    return _stub
+
+
+def train(args, ctx=None):
     setup_logging()
     rank, world_size, local_rank, device = setup_distributed(args.device)
     out_dir = Path(args.out_dir)
@@ -826,9 +847,50 @@ def train(args):
             args.submission_ckpt_every_tokens, step, args.submission_ckpt_every_steps,
         )
 
-        # Full checkpoint (resume-shaped).
+        # Step 17 driver hooks (rank 0 only — no DDP collective reads).
+        if ctx is not None and rank == 0:
+            ctx.tokens_consumed = tokens_consumed
+            if ctx.stop_requested:
+                log(rank, "REQUEST_STOP signal observed; exiting training loop")
+                break
+
+        # Full checkpoint (resume-shaped). With ctx wired, driver.handle_
+        # full_checkpoint orchestrates save + (conditional) candidate
+        # re-eval. The re-eval branch only fires when at least one alive
+        # candidate has pending_reval AND ctx.current_king_hash is set —
+        # neither is reachable from the training loop alone, so the
+        # NotImplementedError stubs are inert in practice.
         if fire_full_ckpt:
-            _save_full_ckpt(reason="cadence")
+            if ctx is not None and rank == 0:
+                step_dir = out_dir / f"step_{step:07d}"
+                driver.handle_full_checkpoint(
+                    ctx,
+                    save_fn=lambda: _save_full_ckpt(reason="cadence"),
+                    free_training_state_fn=_unimplemented_callable(
+                        "free_training_state_fn"),
+                    load_king_fn=_unimplemented_callable("load_king_fn"),
+                    free_king_fn=_unimplemented_callable("free_king_fn"),
+                    download_candidate_fn=_unimplemented_callable(
+                        "download_candidate_fn"),
+                    load_candidate_fn=_unimplemented_callable(
+                        "load_candidate_fn"),
+                    free_candidate_fn=_unimplemented_callable(
+                        "free_candidate_fn"),
+                    eval_pair_fn=_unimplemented_callable("eval_pair_fn"),
+                    restore_training_state_fn=_unimplemented_callable(
+                        "restore_training_state_fn"),
+                    local_workdir=out_dir / "reval_workdir",
+                    checkpoint_dir=step_dir,
+                    step=step,
+                )
+                # Heartbeat + operator-facing review on full-ckpt cadence.
+                try:
+                    driver.write_heartbeat(ctx)
+                    driver.update_morning_review(ctx)
+                except Exception as e:
+                    log(rank, f"WARN: driver heartbeat/review write failed: {e}")
+            else:
+                _save_full_ckpt(reason="cadence")
 
         # Submission checkpoint (bf16 weights only).
         if fire_submission:
@@ -867,6 +929,55 @@ def train(args):
 # ==========================================================================
 # CLI
 # ==========================================================================
+
+def _dry_run_integration_check(resolved_cfg) -> None:
+    """Step 17 dry-run validation. Constructs every prep-cycle subsystem
+    via driver.startup() with a no-op R2 transport + no watchers, then
+    cleanly shuts down. Confirms the integration plumbing wires together
+    without a GPU or live network."""
+    import tempfile
+    from coordinator import Persistence
+
+    class _NoOpTransport:
+        def sync_file(self, lp, k): return True
+        def sync_dir(self, ld, kp): return (1, 0)
+
+    class _MemPersist(Persistence):
+        def __init__(self): self.snap = None
+        def save(self, data): self.snap = data
+        def load(self): return self.snap
+        def clear(self): self.snap = None
+
+    if resolved_cfg is None:
+        run_dir_default = None
+    else:
+        candidate = resolved_cfg.get("_resolved_teutonic_run_dir")
+        run_dir_default = candidate if candidate and Path(candidate).is_dir() else None
+
+    with tempfile.TemporaryDirectory(prefix="teutonic_dryrun_",
+                                     dir=run_dir_default) as tmp:
+        run_dir = Path(tmp) / "run"
+        signal_dir = Path(tmp) / "signals"
+        ctx = driver.startup(
+            run_dir=run_dir,
+            run_name="dry-run",
+            signal_dir=signal_dir,
+            persistence=_MemPersist(),
+            r2_transport=_NoOpTransport(),
+            watchers=None,
+            full_every_tokens=250_000_000,
+            submission_every_tokens=500_000_000,
+            total_tokens=50_000_000_000,
+        )
+        # Exercise the periodic helpers.
+        driver.write_heartbeat(ctx)
+        driver.update_morning_review(ctx)
+        # Clean shutdown.
+        driver.shutdown(ctx, timeout_s=5.0)
+        print(f"  driver subsystems: coordinator={ctx.coordinator.state.value}, "
+              f"pool_alive={len(ctx.pool.alive())}, "
+              f"uploader=stopped, watchers=none", flush=True)
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -1073,6 +1184,12 @@ def main():
                     print(f"  [{section}] keys: "
                           f"{sorted(resolved_cfg[section].keys()) if isinstance(resolved_cfg[section], dict) else resolved_cfg[section]}",
                           flush=True)
+        # Step 17 dry-run integration check: construct + tear down every
+        # subsystem the driver wires up, with a no-op R2 transport.
+        # Validates the integration plumbing end-to-end without GPU.
+        _dry_run_integration_check(resolved_cfg)
+        print("all subsystems initialized cleanly; dry-run flag set, exiting cleanly.",
+              flush=True)
         return
 
     # --phase is only required for non-dry-run launches.
@@ -1117,7 +1234,115 @@ def main():
                 f"{args.king_revision[:12]}: {type(e).__name__}: {e}")
         args.king_dir = local
 
-    train(args)
+    # Step 17 driver integration. Rank-0-only: in distributed runs the
+    # coordinator/watchers/uploader run on rank 0 only (one set of
+    # subsystems per node, not one per rank). Non-rank-0 workers run
+    # train(args) without ctx. Rank is read from torchrun's RANK env var
+    # before setup_distributed() inside train().
+    is_rank_0 = os.environ.get("RANK", "0") == "0"
+    ctx = None
+    if is_rank_0:
+        ctx = _build_run_context(args, resolved_cfg)
+
+    try:
+        train(args, ctx=ctx)
+    finally:
+        if ctx is not None:
+            try:
+                driver.shutdown(ctx, timeout_s=300.0)
+            except Exception as e:
+                print(f"WARN: driver shutdown raised {type(e).__name__}: {e}",
+                      flush=True)
+
+
+def _build_run_context(args, resolved_cfg):
+    """Construct the rank-0 driver RunContext for a real launch.
+    Wires:
+      - JSON-file persistence at <out_dir>/coordinator_state.json
+      - R2 transport from durability.r2 config (or no-op if disabled)
+      - signals/ directory under teutonic_run_dir
+      - No watchers in this commit; production launch wires the king +
+        recommit watchers in Step 17.5 / 18 once IP allocation is final.
+    """
+    from coordinator import Persistence
+
+    class _JsonFilePersist(Persistence):
+        def __init__(self, path: Path):
+            self.path = path
+        def save(self, data) -> None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2, default=str))
+            os.replace(tmp, self.path)
+        def load(self):
+            if not self.path.exists():
+                return None
+            try:
+                return json.loads(self.path.read_text())
+            except (json.JSONDecodeError, OSError):
+                return None
+        def clear(self) -> None:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    class _NoOpTransport:
+        def sync_file(self, lp, k): return True
+        def sync_dir(self, ld, kp): return (1, 0)
+
+    out_dir = Path(args.out_dir)
+    persistence = _JsonFilePersist(out_dir / "coordinator_state.json")
+
+    # R2 transport.
+    transport = None
+    if resolved_cfg is not None:
+        try:
+            from r2_uploader import R2Uploader
+            transport = R2Uploader.from_config(resolved_cfg)
+        except Exception as e:
+            print(f"WARN: R2Uploader.from_config failed ({e}); "
+                  f"using no-op transport for driver", flush=True)
+    if transport is None:
+        transport = _NoOpTransport()
+
+    # Resolve teutonic_run_dir for signals/.
+    if resolved_cfg is not None:
+        run_dir_root = resolved_cfg.get("_resolved_teutonic_run_dir",
+                                        str(out_dir))
+    else:
+        run_dir_root = str(out_dir)
+    signal_dir = Path(run_dir_root) / "signals"
+
+    # Cadence from config (with sensible defaults).
+    sched = (resolved_cfg or {}).get("schedule") or {}
+    ckpt = (resolved_cfg or {}).get("checkpointing") or {}
+    full_every = (
+        args.full_ckpt_every_tokens
+        or ckpt.get("full_every_tokens")
+        or 250_000_000
+    )
+    sub_every = (
+        args.submission_ckpt_every_tokens
+        or ckpt.get("submission_every_tokens")
+        or 500_000_000
+    )
+    total_tokens = sched.get("total_tokens") or args.total_tokens or 50_000_000_000
+    run_name = (resolved_cfg or {}).get("run", {}).get("name") or "teutonic_run"
+
+    ctx = driver.startup(
+        run_dir=out_dir,
+        run_name=run_name,
+        signal_dir=signal_dir,
+        persistence=persistence,
+        r2_transport=transport,
+        watchers=None,
+        full_every_tokens=int(full_every),
+        submission_every_tokens=int(sub_every),
+        total_tokens=int(total_tokens),
+    )
+    driver.install_request_stop_handler(ctx)
+    return ctx
 
 
 if __name__ == "__main__":

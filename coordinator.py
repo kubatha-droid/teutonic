@@ -345,6 +345,18 @@ class Coordinator:
         self.persistence: Persistence = persistence or NoOpPersistence()
         # (timestamp, from_state, event, payload, to_state)
         self.history: list[tuple[float, State, Event, dict, State]] = []
+        # Operator-gate latches (one-shot for the lifetime of a run).
+        # Once True, the gate is dead; restart preserves the bit so the
+        # gate does not re-fire mid-run.
+        self.first_submit_gate_passed: bool = False
+
+    def mark_first_submit_gate_passed(self) -> None:
+        """Latch the first-submit operator gate. Idempotent. Persists
+        immediately so a crash post-approval doesn't re-prompt."""
+        if self.first_submit_gate_passed:
+            return
+        self.first_submit_gate_passed = True
+        self.persistence.save(self._snapshot())
 
     def dispatch(self, event: Event, **payload) -> State:
         """Apply `event` to the current state.
@@ -387,6 +399,7 @@ class Coordinator:
                 (ts, fs.value, ev.value, payload, ts2.value if hasattr(ts2, "value") else ts2)
                 for (ts, fs, ev, payload, ts2) in self.history
             ],
+            "first_submit_gate_passed": self.first_submit_gate_passed,
         }
 
     def restore(self) -> bool:
@@ -407,6 +420,11 @@ class Coordinator:
             log.warning("coordinator restore failed (%s); staying IDLE", e)
             return False
         self.state = saved_state
+        # Restore operator-gate latches (default False for older
+        # snapshots that predate the field).
+        self.first_submit_gate_passed = bool(
+            snap.get("first_submit_gate_passed", False)
+        )
         # Note: history is intentionally not restored — the snapshot is
         # for state alone. 16c's persistence impl can opt to restore
         # history too, but the test contract for 16a is just `state`.

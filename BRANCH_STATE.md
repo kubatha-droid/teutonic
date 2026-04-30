@@ -180,8 +180,11 @@ As of April 2026, FA4 is forward-pass-first, GQA-incomplete, requires CUDA 13. R
 
 Estimated re-evaluation window: late 2026.
 
-### B300 hardware status
-sm_103 toolchain (Triton + Liger + torch.compile) maturity unverified. Bench session in progress at session-time of writing this doc (Step 17.5 — bench bundle when B300 IP arrives).
+### B300 hardware status (verified 2026-04-30)
+1×B300 SXM6 AC bench session confirmed Triton bundled with `torch 2.7.1+cu128` ships a `ptxas-blackwell` that rejects `sm_103a`, breaking **all** `torch.compile` paths on B300. Native `sm_103` compile from source requires CUDA 12.9+ (12.8's nvcc rejects `-arch=sm_103`). flash-attn 2.8.3's `setup.py` hardcodes archs 80/90/100/120 (no `sm_103` branch). Pre-built flash-attn 2.8.3 wheel works on B300 via PTX-JIT for both forward and backward. **Production verdict: stay on 8×B200.** B300 reaches only 39% of B200 throughput in degraded (no-compile) mode (~13.6K tok/s/rank vs B200's ~35K with full stack).
+
+### B300 re-bench trigger
+When torch ≥ 2.8 or Triton with `sm_103a` support lands, re-run the combo matrix on 1×B300 to validate compile + Liger paths. Current stack (`torch 2.7.1+cu128` + Triton bundled) hard-fails on `sm_103a` rejection. Bench artifacts from the 2026-04-30 session preserved at `/persistent/bench-results/b300-1gpu/` on the main box. Pre-built flash-attn 2.8.3 wheel sufficient for B300 deployment (PTX-JIT covers `sm_103`); custom wheel build not required. Estimated re-evaluation window: 4-8 weeks from 2026-04-30.
 
 ### Hardware capability cache
 Plan: `/persistent/hardware_capabilities/sm_<XXX>.json` to avoid repeated pre-flight probes.

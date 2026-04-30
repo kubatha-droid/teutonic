@@ -105,6 +105,15 @@ class Event(str, Enum):
     EVAL_FAILED = "eval_failed"
     # Eval crashed (network, OOM, etc.). EVAL_*/SUBMISSION_PENDING -> TRAINING.
     EVAL_ERROR = "eval_error"
+    # Bridge (Step 16-bridge + 17): eval crossed threshold AND a candidate
+    # was added to the pool, but no signals/HOTKEY_READY exists, so the
+    # operator hasn't authorized submission yet. Semantically "passed but
+    # stockpiled, not submitting now". EVAL_RUNNING -> TRAINING.
+    # Distinct from EVAL_FAILED: that means the eval did not pass; this
+    # means it passed and we chose not to submit. Surface in run history
+    # as a positive event; future operators reading the log should not
+    # confuse stockpile decisions with eval failures.
+    EVAL_STOCKPILED = "eval_stockpiled"
     # Sanitization + staging built; ready to upload.
     # SUBMISSION_PENDING -> SUBMISSION_IN_FLIGHT.
     SUBMIT_BUILD_DONE = "submit_build_done"
@@ -187,6 +196,7 @@ TRANSITIONS: dict[tuple[State, Event], State] = {
     (State.EVAL_RUNNING, Event.EVAL_PASSED): State.SUBMISSION_PENDING,
     (State.EVAL_RUNNING, Event.EVAL_FAILED): State.TRAINING,
     (State.EVAL_RUNNING, Event.EVAL_ERROR): State.TRAINING,
+    (State.EVAL_RUNNING, Event.EVAL_STOCKPILED): State.TRAINING,
     (State.EVAL_RUNNING, Event.SHUTDOWN_REQUESTED): State.STOPPING,
     (State.EVAL_RUNNING, Event.FATAL_ERROR): State.TERMINAL_ERROR,
     (State.EVAL_RUNNING, Event.WATCHER_DIED): State.EVAL_RUNNING,

@@ -65,8 +65,14 @@ def test_state_count_locked():
 
 
 def test_event_count_locked():
-    """Closed set: 23 events."""
-    assert len(list(Event)) == 23
+    """Closed set: 24 events.
+
+    Step 17 grew the count from 23 to 24 by adding EVAL_STOCKPILED —
+    distinguishing "eval crossed threshold but no HOTKEY_READY signal"
+    from EVAL_FAILED (which means the eval actually didn't pass). Any
+    further additions need explicit authorization since the FSM is the
+    coordination contract for every wired component."""
+    assert len(list(Event)) == 24
 
 
 def test_terminal_states_have_no_outgoing_transitions():
@@ -500,4 +506,80 @@ def test_coordinator_does_not_import_gate_keys_or_arch_invariants():
     assert "train_v1" not in sys.modules, (
         "importing coordinator pulled train_v1 into sys.modules — "
         "transitive dependency through some other module breaks isolation"
+    )
+
+
+# ---------------------------------------------------------------------------
+# EVAL_STOCKPILED (Step 17 FSM extension)
+# ---------------------------------------------------------------------------
+
+def test_eval_stockpiled_event_exists():
+    """Step 17 introduces EVAL_STOCKPILED as a separate event from
+    EVAL_PASSED / EVAL_FAILED. Surface check: the enum value is exposed
+    and routes from EVAL_RUNNING back to TRAINING."""
+    assert Event.EVAL_STOCKPILED.value == "eval_stockpiled"
+    assert (State.EVAL_RUNNING, Event.EVAL_STOCKPILED) in TRANSITIONS
+    assert TRANSITIONS[(State.EVAL_RUNNING, Event.EVAL_STOCKPILED)] == State.TRAINING
+
+
+def test_eval_stockpiled_dispatch_round_trip():
+    """End-to-end: TRAINING -> EVAL_PENDING -> EVAL_RUNNING ->
+    (stockpiled) -> TRAINING. The bridge driver follows this path
+    when eval crosses threshold but no HOTKEY_READY signal is present."""
+    c = Coordinator()
+    c.dispatch(Event.INITIALIZED)
+    c.dispatch(Event.EVAL_TRIGGER_FIRED)
+    c.dispatch(Event.EVAL_STARTED)
+    assert c.state == State.EVAL_RUNNING
+    c.dispatch(Event.EVAL_STOCKPILED, candidate_id="cand_x", lcb=0.022)
+    assert c.state == State.TRAINING
+    # History records the stockpile decision with payload.
+    last = c.history[-1]
+    assert last[2] == Event.EVAL_STOCKPILED
+    assert last[3] == {"candidate_id": "cand_x", "lcb": 0.022}
+
+
+def test_eval_stockpiled_distinct_from_eval_failed():
+    """Both route EVAL_RUNNING -> TRAINING but they are different
+    events. Audit log readers must be able to tell them apart."""
+    assert Event.EVAL_STOCKPILED != Event.EVAL_FAILED
+    assert (TRANSITIONS[(State.EVAL_RUNNING, Event.EVAL_STOCKPILED)]
+            == TRANSITIONS[(State.EVAL_RUNNING, Event.EVAL_FAILED)])
+
+
+def test_eval_stockpiled_illegal_from_other_states():
+    """EVAL_STOCKPILED only makes sense from EVAL_RUNNING. From any
+    other state it must be illegal (caught by the parametrized illegal-
+    pair test, but verified explicitly here for documentation)."""
+    for s in State:
+        if s == State.EVAL_RUNNING:
+            continue
+        assert (s, Event.EVAL_STOCKPILED) not in TRANSITIONS, (
+            f"EVAL_STOCKPILED unexpectedly legal from {s.value}"
+        )
+
+
+def test_eval_stockpiled_payload_round_trips_through_persistence():
+    """The bridge driver attaches candidate metadata to the dispatch
+    payload so a post-mortem run reconstruction can identify which
+    candidate was stockpiled in which window."""
+    from coordinator import Persistence
+    saved: dict = {}
+    class _Mem(Persistence):
+        def save(self, data): saved.update(data)
+        def load(self): return None
+        def clear(self): saved.clear()
+    c = Coordinator(persistence=_Mem())
+    c.dispatch(Event.INITIALIZED)
+    c.dispatch(Event.EVAL_TRIGGER_FIRED)
+    c.dispatch(Event.EVAL_STARTED)
+    c.dispatch(Event.EVAL_STOCKPILED,
+               candidate_id="cand_2026-04-30T03:42:00Z_12.4B",
+               lcb=0.022, mu_hat=0.038,
+               reason="no_hotkey_ready_signal")
+    # History serialized into snapshot.
+    history = saved.get("history") or []
+    assert any(
+        ev == "eval_stockpiled" and payload.get("reason") == "no_hotkey_ready_signal"
+        for (_, _, ev, payload, _) in history
     )

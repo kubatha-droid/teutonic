@@ -42,6 +42,14 @@ schedule:
   warmup_tokens: 500_000_000
   cooldown_tokens: 2_000_000_000
   total_tokens: 50_000_000_000
+  # Cooldown trigger mode. "auto" enters cooldown at
+  # total_tokens - cooldown_tokens (the historical default). "manual"
+  # stays in the stable phase indefinitely; cooldown only fires when
+  # the operator drops signals/REQUEST_COOLDOWN. Manual lets the
+  # operator extend the run past total_tokens if the trajectory is
+  # still descending.
+  cooldown_mode: auto             # "auto" | "manual"
+  signal_dir: ${TEUTONIC_RUN_DIR}/signals  # consumed by manual mode
 
 optimizer:
   peak_lr: 5.0e-5

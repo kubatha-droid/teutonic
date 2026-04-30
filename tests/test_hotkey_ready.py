@@ -124,7 +124,7 @@ def test_hotkey_ready_signal_invalid_format_logs_error(tmp_path, caplog):
     res = consume_hotkey_ready_signal(
         c, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, cand: {"success": True},
+        submit_fn=lambda w, hk, ss58, cand: {"success": True},
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_MALFORMED
     assert sig_path.exists()  # KEPT, not deleted
@@ -144,14 +144,18 @@ def test_hotkey_ready_with_explicit_candidate_id(tmp_path):
     res = consume_hotkey_ready_signal(
         c, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, cand: (submit_calls.append((ss58, cand.id)),
-                                      {"success": True})[1],
+        submit_fn=lambda w, hk, ss58, cand: (
+            submit_calls.append((w, hk, ss58, cand.id)),
+            {"success": True})[1],
         wallet_resolver=lambda w, h: HOTKEY_OURS,
         candidate_artifact_to_local_fn=lambda c: artifact,
     )
     assert res.outcome == HotkeyReadyOutcome.SUBMITTED
     assert res.selected_candidate_id == cand.id
-    assert submit_calls == [(HOTKEY_OURS, cand.id)]
+    # Wallet + hotkey-name plumbed through from the parsed HOTKEY_READY
+    # signal text "subnet3:subnet3@5:<cand_id>" to submit_fn so production
+    # can derive coldkey_prefix from wallet_name (validator gate, a36e71d).
+    assert submit_calls == [("subnet3", "subnet3@5", HOTKEY_OURS, cand.id)]
     assert not sig_path.exists()  # deleted on success
     assert pool.get(cand.id).status == "submitted"
 
@@ -170,7 +174,7 @@ def test_hotkey_ready_without_candidate_id_picks_highest_lcb(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, cand: {"success": True},
+        submit_fn=lambda w, hk, ss58, cand: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
         candidate_artifact_to_local_fn=lambda c: artifact,
     )
@@ -189,7 +193,7 @@ def test_hotkey_ready_with_burned_hotkey_keeps_signal(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: {HOTKEY_OURS, HOTKEY_OTHER},  # ours is burned
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_HOTKEY_BURNED
@@ -208,7 +212,7 @@ def test_hotkey_ready_refuses_pending_reval_candidate_keeps_signal(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_CANDIDATE_PENDING_REVAL
@@ -229,7 +233,7 @@ def test_hotkey_ready_refuses_dead_candidate_keeps_signal(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_CANDIDATE_NOT_ALIVE
@@ -247,7 +251,7 @@ def test_hotkey_ready_refuses_unknown_candidate_id_keeps_signal(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_CANDIDATE_NOT_FOUND
@@ -265,7 +269,7 @@ def test_hotkey_ready_wallet_not_found_keeps_signal(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: None,  # not found
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_WALLET_NOT_FOUND
@@ -283,7 +287,7 @@ def test_hotkey_ready_seen_unreachable_keeps_signal(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: None,                     # unreachable
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
     )
     assert res.outcome == HotkeyReadyOutcome.KEPT_SEEN_UNREACHABLE
@@ -303,7 +307,7 @@ def test_signal_file_deleted_after_successful_submission(tmp_path):
     consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
         candidate_artifact_to_local_fn=lambda c: artifact,
     )
@@ -325,7 +329,7 @@ def test_signal_file_deleted_after_rejected_submission(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": False, "error": "validator_rejected"},
+        submit_fn=lambda w, hk, ss58, c: {"success": False, "error": "validator_rejected"},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
         candidate_artifact_to_local_fn=lambda c: artifact,
     )
@@ -372,7 +376,7 @@ def test_first_submit_gate_composes_with_hotkey_ready(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
         candidate_artifact_to_local_fn=lambda c: artifact,
     )
@@ -392,7 +396,7 @@ def test_run_completes_with_zero_submissions_when_no_signal_arrives(tmp_path):
     res = consume_hotkey_ready_signal(
         coord, pool=pool, signal_dir=sig_dir,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         wallet_resolver=lambda w, h: HOTKEY_OURS,
     )
     assert res.outcome == HotkeyReadyOutcome.NO_ALIVE_CANDIDATES

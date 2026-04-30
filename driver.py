@@ -355,7 +355,7 @@ def handle_submission_pending(
     ctx: RunContext,
     *,
     read_seen_fn: Callable[[], Optional[set[str]]],
-    submit_fn: Callable[[str, Any], dict],
+    submit_fn: Callable[[str, str, str, Any], dict],
     sanitize_fn: Optional[Callable[[Path], None]] = None,
     candidate_artifact_to_local_fn: Optional[Callable[[Any], Optional[Path]]] = None,
     wallet_resolver: Optional[Callable[[str, str], Optional[str]]] = None,
@@ -370,6 +370,12 @@ def handle_submission_pending(
       2. consume_hotkey_ready_signal (parses signal, picks candidate,
          resolves wallet, runs run_submit_flow on success).
       3. Returns result dict for telemetry.
+
+    submit_fn signature: (wallet_name, hotkey_name, resolved_ss58,
+    candidate) -> {"success": bool, ...}. wallet_name is required so
+    production submit_fn can call derive_coldkey_prefix() (from
+    submit_trained.py) to build the HF repo path that satisfies the
+    validator's coldkey-prefix gate (validator.py:1875).
 
     On REJECTED first-submit gate: return early; coordinator is in
     TERMINAL_ERROR.

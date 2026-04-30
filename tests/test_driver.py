@@ -455,7 +455,7 @@ def test_handle_submission_pending_composes_first_submit_and_hotkey_ready(tmp_pa
     out = handle_submission_pending(
         ctx,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         candidate_artifact_to_local_fn=lambda c: art,
         wallet_resolver=lambda w, h: "5HgDyvFUXW3NS46dQ45HiJvE3YUGPJt483xCy57qSCD9WZRa",
         first_submit_sleep_fn=lambda s: None,
@@ -483,7 +483,7 @@ def test_handle_submission_pending_first_submit_rejected_returns_early(tmp_path)
     out = handle_submission_pending(
         ctx,
         read_seen_fn=lambda: set(),
-        submit_fn=lambda ss58, c: {"success": True},
+        submit_fn=lambda w, hk, ss58, c: {"success": True},
         first_submit_sleep_fn=lambda s: None,
     )
     assert out["first_submit_gate"] == "rejected"

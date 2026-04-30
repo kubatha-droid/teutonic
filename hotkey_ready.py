@@ -176,7 +176,7 @@ def consume_hotkey_ready_signal(
     pool,
     signal_dir: Path,
     read_seen_fn: Callable[[], Optional[set[str]]],
-    submit_fn: Callable[[str, object], dict],
+    submit_fn: Callable[[str, str, str, object], dict],
     sanitize_fn: Optional[Callable[[Path], None]] = None,
     wallet_resolver: Callable[[str, str], Optional[str]] = default_wallet_resolver,
     candidate_artifact_to_local_fn: Callable[[object], Optional[Path]] = None,
@@ -194,9 +194,16 @@ def consume_hotkey_ready_signal(
             APPROVE/REJECT-FIRST-SUBMIT files for first_submit_gate
             composition; first_submit_gate is the caller's job).
         read_seen_fn: from submit_flow — returns the seen-set or None.
-        submit_fn: (resolved_ss58, candidate) -> {"success": bool, ...}.
-            The two-arg signature lets the implementation pin the
-            artifact (HF repo name uses candidate.id + ss58 prefix).
+        submit_fn: (wallet_name, hotkey_name, resolved_ss58, candidate)
+            -> {"success": bool, ...}. The wallet_name + hotkey_name
+            come from the parsed HOTKEY_READY signal ("wallet:hotkey
+            [:candidate_id]"); resolved_ss58 is the bittensor-resolved
+            address; candidate is the CandidatePool entry. Production
+            submit_fn uses wallet_name to call derive_coldkey_prefix()
+            from submit_trained.py and build the HF repo path
+            "<hf_user>/Teutonic-VIII-<coldkey_prefix>-<suffix>" that
+            satisfies the validator's coldkey-prefix gate
+            (validator.py:1875, locked commit a36e71d).
         sanitize_fn: forwarded to run_submit_flow.
         wallet_resolver: (wallet, hotkey_name) -> ss58 or None.
         candidate_artifact_to_local_fn: (candidate) -> local Path or
@@ -324,7 +331,7 @@ def consume_hotkey_ready_signal(
         hotkey=ss58,
         challenger_path=local_artifact,
         read_seen_fn=read_seen_fn,
-        submit_fn=lambda: submit_fn(ss58, candidate),
+        submit_fn=lambda: submit_fn(parsed.wallet, parsed.hotkey_name, ss58, candidate),
         sanitize_fn=sanitize_fn,
     )
 

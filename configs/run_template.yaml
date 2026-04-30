@@ -113,12 +113,22 @@ abort_thresholds:
   no_progress_hours: 4
 
 swap:
-  # Auto-swap policy (option α: full restart on swap)
+  # Auto-swap policy (option α: full restart on swap). All thresholds
+  # consumed by swap_decision.py (Step 16e) override module-level
+  # defaults at run time.
   enable: true
-  gap_threshold: 0.05            # auto-swap if our_loss - new_king_nll >= this
-  decision_timeout_minutes: 5
+  gap_threshold: 0.05             # GAP_LARGE — auto-swap if our_loss - new_king_nll >= this
+  decision_timeout_minutes: 5     # DECISION_TIMEOUT_SEC / 60
   default_on_timeout: swap        # alt: continue
-  skip_if_within_last_tokens: 1_000_000_000
+  skip_if_within_last_tokens: 1_000_000_000   # SWAP_LATE_CUTOFF
+  min_swap_floor_tokens: 1_000_000_000        # MIN_SWAP_FLOOR — first 1B disallows swap
+  abort_nll_floor: 2.05           # ABORT_NLL_FLOOR — new_king_nll below this aborts
+  # Untrainable-king detection (sniper918 anti-FT defense). Cheap
+  # state_dict-only check — no forward pass.
+  weight_norm_ratio_max: 100      # WEIGHT_NORM_RATIO_MAX — sniper918 baseline ~145,428x
+  layernorm_gamma_max: 50         # LAYERNORM_GAMMA_MAX — sniper918 baseline ~1943
+  # Operator override signal directory (APPROVE_SWAP / REJECT_SWAP files).
+  signal_dir: ${TEUTONIC_RUN_DIR}/signals
   # Swap mechanics: reset training state but preserve the corpus cursor
   # and the held-out eval shards.
   reset_tokens_consumed: true

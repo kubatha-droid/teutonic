@@ -66,10 +66,16 @@ optimizer:
   fused: false
 
 batch:
-  micro_batch: 2
-  grad_accum: 8
+  # Locked from 4xB200 smoke sweep 2026-04-30. mb=6/accum=3 wins
+  # +15.6% throughput over mb=4/accum=4 with safe 50 GB peak-memory
+  # headroom on the 178 GB B200 variant. mb=8/accum=2 yielded only
+  # +2.4% over mb=6 with reduced headroom -- not worth the production
+  # risk. Effective batch = 18 (vs prior 16); within typical
+  # hyperparameter sensitivity range, no LR retune required.
+  micro_batch: 6
+  grad_accum: 3
   seq_len: 2048
-  # Global batch ≈ 262K tokens at world_size=8 (mb=2 × ga=8 × seq=2048 × 8 ranks)
+  # Global batch ≈ 295K tokens at world_size=8 (mb=6 × ga=3 × seq=2048 × 8 ranks)
 
 attention:
   # Qwen3 head_dim=128 is the FA2 sweet spot.
@@ -155,7 +161,7 @@ durability:
   # use fastest settings.
   r2:
     enabled: true
-    bucket: teutonic
+    bucket: teutonic3
     endpoint: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
     sync_full_checkpoints: true
     sync_submissions: true

@@ -130,6 +130,52 @@ class R2Uploader:
                 fail += 1
         return ok, fail
 
+    def download_file(self, key: str, local_path: str | Path) -> bool:
+        """Download a single object to `local_path`. Returns True on
+        success, False otherwise. Never raises. Creates parent dirs."""
+        client = self._client_or_none()
+        if client is None:
+            return False
+        try:
+            local_path = Path(local_path)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            client.download_file(self.bucket, key, str(local_path))
+            return True
+        except Exception as e:
+            log.warning("R2 download_file failed for %s -> %s: %s",
+                        key, local_path, e)
+            return False
+
+    def delete_prefix(self, key_prefix: str) -> int:
+        """Best-effort delete of every object under `key_prefix`. Returns
+        count deleted; 0 on any error. Never raises. Used by the
+        candidate-pool LRU eviction + dead-candidate cleanup."""
+        client = self._client_or_none()
+        if client is None:
+            return 0
+        try:
+            paginator = client.get_paginator("list_objects_v2")
+            keys: list[str] = []
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=key_prefix):
+                for obj in (page.get("Contents") or []):
+                    if "Key" in obj:
+                        keys.append(obj["Key"])
+            if not keys:
+                return 0
+            # delete_objects caps at 1000 per call.
+            deleted = 0
+            for i in range(0, len(keys), 1000):
+                batch = keys[i:i + 1000]
+                client.delete_objects(
+                    Bucket=self.bucket,
+                    Delete={"Objects": [{"Key": k} for k in batch]},
+                )
+                deleted += len(batch)
+            return deleted
+        except Exception as e:
+            log.warning("R2 delete_prefix failed for prefix=%s: %s", key_prefix, e)
+            return 0
+
     def prune(self, key_prefix: str, keep_n: int) -> int:
         """Keep the most-recent `keep_n` objects under key_prefix; delete
         the rest. Returns count deleted; 0 on any error."""

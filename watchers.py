@@ -420,7 +420,8 @@ class WatcherManager:
                  shutdown_timeout_s: float = DEFAULT_SHUTDOWN_TIMEOUT_S,
                  sustained_alive_threshold_s: float = 60.0,
                  time_fn: Callable[[], float] = time.time,
-                 orphan_reaper: Optional[Callable[[], list[str]]] = None):
+                 orphan_reaper: Optional[Callable[[], list[str]]] = None,
+                 on_dispatch_callback: Optional[Callable[["WatcherEvent"], None]] = None):
         self.coordinator = coordinator
         self.watchers: dict[str, Watcher] = {w.name: w for w in watchers}
         self.trackers: dict[str, RestartTracker] = {
@@ -437,6 +438,12 @@ class WatcherManager:
         self.sustained_alive_threshold_s = sustained_alive_threshold_s
         self._time = time_fn
         self._orphan_reaper = orphan_reaper or (lambda: [])
+        # Bridge hook: callable invoked AFTER each successful coordinator
+        # dispatch. Driver in step 17 wires this to e.g.
+        # candidate_pool.mark_pending_reval_all_alive on NEW_KING_DETECTED.
+        # Side effect — does not influence FSM behavior. Best-effort:
+        # exceptions are caught and logged, never propagated.
+        self._on_dispatch_callback = on_dispatch_callback
         self._shutdown = False
         self._exhausted = False
         # Tracks watchers known to be in the dead state. A watcher
@@ -605,6 +612,18 @@ class WatcherManager:
             # The watcher's job is to emit truthful signals; if the FSM
             # rejects, that's a state-machine question handled elsewhere.
             log.warning("coordinator rejected %s: %s", ev.event_type, e)
+            # Do not invoke the bridge hook on failed dispatch — the
+            # event was not accepted by the FSM, so any side effect
+            # (e.g., flagging pending_reval) would race with reality.
+            return
+        # Bridge: invoke the optional dispatch hook for side effects
+        # like candidate-pool pending_reval flagging.
+        if self._on_dispatch_callback is not None:
+            try:
+                self._on_dispatch_callback(ev)
+            except Exception as e:
+                log.warning("on_dispatch_callback raised %s for %s; continuing",
+                            type(e).__name__, ev.event_type)
 
     # ---- shutdown ----------------------------------------------------
 

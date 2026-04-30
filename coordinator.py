@@ -349,6 +349,20 @@ class Coordinator:
         # Once True, the gate is dead; restart preserves the bit so the
         # gate does not re-fire mid-run.
         self.first_submit_gate_passed: bool = False
+        # Bridge: candidate-pool snapshot (list of dicts). The pool
+        # itself lives in candidate_pool.CandidatePool; coordinator only
+        # carries the serialized form so persistence is centralized.
+        # Driver in step 17 reconstructs CandidatePool.deserialize on
+        # restore and writes back via set_candidate_pool_snapshot.
+        self.candidate_pool_snapshot: list[dict] = []
+
+    def set_candidate_pool_snapshot(self, snap: list[dict]) -> None:
+        """Replace the carried candidate-pool snapshot and persist
+        immediately. Idempotent on equal input."""
+        if self.candidate_pool_snapshot == snap:
+            return
+        self.candidate_pool_snapshot = list(snap)
+        self.persistence.save(self._snapshot())
 
     def mark_first_submit_gate_passed(self) -> None:
         """Latch the first-submit operator gate. Idempotent. Persists
@@ -400,6 +414,7 @@ class Coordinator:
                 for (ts, fs, ev, payload, ts2) in self.history
             ],
             "first_submit_gate_passed": self.first_submit_gate_passed,
+            "candidate_pool": list(self.candidate_pool_snapshot),
         }
 
     def restore(self) -> bool:
@@ -425,6 +440,10 @@ class Coordinator:
         self.first_submit_gate_passed = bool(
             snap.get("first_submit_gate_passed", False)
         )
+        # Bridge: candidate-pool restore (default empty for older
+        # snapshots that predate the field).
+        cp = snap.get("candidate_pool", [])
+        self.candidate_pool_snapshot = list(cp) if isinstance(cp, list) else []
         # Note: history is intentionally not restored — the snapshot is
         # for state alone. 16c's persistence impl can opt to restore
         # history too, but the test contract for 16a is just `state`.

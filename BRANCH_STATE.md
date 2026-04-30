@@ -240,6 +240,52 @@ Deferred per Step 14a hardening (low risk; standard fields are bounded). **Audit
 
 ---
 
+## 9. Operator-Driven Submission Workflow (Run 1, 2026-04-30 launch)
+
+For Run 1 (50B production training, launched 2026-04-30 13:28 UTC), inline eval-runner integration was DEFERRED. Submission workflow is operator-driven via `eval_candidate.py`:
+
+1. **Training produces submission checkpoints automatically** every 500M tokens to `<out_dir>/submissions/step_NNNNNNN.safetensors`. First submission ckpt at step 1696 (500M tokens, ~14:36 UTC).
+2. **When operator wants to assess a candidate**, run on the production box (or any box with the eval stack):
+   ```bash
+   cd /root/teutonic
+   source .venv/bin/activate
+   source /persistent/teutonic_run/.r2_env  # for R2 manifest fetch
+   python eval_candidate.py \
+     --candidate-ckpt /persistent/teutonic_run/main_run_50b/submissions/step_NNNNNNN.safetensors \
+     --king-repo iris-999/Teutonic-VIII-5GCPdbk3-v23x_r5s150_70-01
+   ```
+   Defaults: `--num-windows 10000` (locked validator EVAL_N), held-out shard via `eval_shards.json`, GPU partition auto-detected, alpha=0.001, threshold 0.015.
+3. **Output is a verdict** with mu_hat / LCB / recommendation: `SUBMIT` (LCB ≥ 0.015), `MARGINAL` (0.012-0.015), or `DEFER` (< 0.012). Exit code mirrors recommendation (0 / 1 / 2).
+4. **If candidate qualifies**, operator decides whether to submit.
+5. **Submission via `submit_trained.py`** CLI (already validator-math-correct + audited 2026-04-30; auto-derives coldkey prefix from `--wallet-name`).
+6. **Hotkey registration** at submission time — `subnet3b` coldkey, ~0.5 TAO. Pre-registration is intentionally avoided to conserve TAO.
+
+### Validator seed-match notes
+
+`eval_candidate.py`'s seed_str shape mirrors the validator's eval_server.py:407: `f"{block_hash}:{hotkey}"`. Two modes:
+
+- **`--block-hash` + `--hotkey` provided**: byte-for-byte validator match. Use this AFTER chain reveal to verify the validator's online LCB will match expectation. Only possible post-`set_reveal_commitment`.
+- **Preflight (no block_hash)**: deterministic seed from `preflight:<candidate-basename>:<king-repo>`. Different shard/windows than validator's eventual sample. Run multiple `--preflight-tag` values to bound variance. mu_hat / LCB are representative estimates, not byte-for-byte.
+
+### Items deferred to Run 2 prep cycle
+
+The full inline eval-runner integration (autonomous candidate stockpile during training) was deferred. Specifically (per the 2026-04-30 Phase 1 analysis):
+
+- **G1**: `KingWatcher` class (subprocess wrapper polling Hippius dashboard.json every 30s, emits NEW_KING_DETECTED via Watcher protocol). ~150 lines.
+- **G2**: `submission_eval_orchestrator.py` for multi-GPU paired-eval at submission cadence (parallel king/challenger across GPU pairs). ~250 lines, distinct shape from `reval_orchestrator.py` which handles sequential per-candidate re-eval at full-checkpoint cadence.
+- **G3**: Token-batch builder for held-out shards with blake2b/PCG64 sampling matching validator math. ~100 lines (partially landed in `eval_candidate.py`'s `select_held_out_shard`).
+- **G4**: DDP all-rank pause/resume coordination at submission cadence + compile-cache preservation strategy (model.to("cpu") + back, vs free-and-recompile).
+- **G5**: King artifact pre-cache automation when a NEW_KING_DETECTED fires (currently manual via `huggingface_hub.snapshot_download`).
+- **G6**: Validator-seed-match audit codified as a test (asserts `eval_candidate.build_seed_str` == `eval_server.py:407` literal).
+
+### Why deferred
+
+Estimated 9-10 hours of integration work on running production with real risk (DDP coordination, compile-cache invalidation, ~5% wall-clock overhead per submission cadence). Operator-driven workflow delivers the same submission outcome with 0 hours of integration risk: the operator runs `eval_candidate.py` whenever they care to assess a checkpoint, and the existing `submit_trained.py` CLI handles the chain commit + HF upload correctly. Total operator effort per submission: ~2 minutes (run script, read verdict, decide).
+
+For Run 2 prep: integrate the eval-runner during the prep cycle (off the training hot-path), with the same surgical fix-then-smoke discipline that landed Run 1.
+
+---
+
 ## Architecture diagram (text)
 
 ```

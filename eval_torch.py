@@ -54,6 +54,7 @@ import boto3
 import numpy as np
 import torch
 import torch.nn.functional as F
+import botocore
 from botocore.config import Config as BotoConfig
 from collections import defaultdict
 from transformers import AutoModelForCausalLM
@@ -71,13 +72,24 @@ class R2:
         # Hippius can be slow on large ranged reads — 5min read_timeout
         # avoids spurious "Read timeout on endpoint URL: None" failures.
         _pool = max(SHARD_DL_WORKERS * 2, 32)
+        access_key = os.environ["TEUTONIC_R2_ACCESS_KEY"]
+        secret_key = os.environ["TEUTONIC_R2_SECRET_KEY"]
+        # access_key=secret_key="dummy" is the convention for public buckets
+        # (e.g., Hippius). Signing with dummy creds would fail authentication;
+        # UNSIGNED skips signing entirely. The authed path is preserved for
+        # real R2 buckets we own.
+        primary_unsigned = (access_key == "dummy" and secret_key == "dummy")
+        primary_cfg_kwargs = {}
+        if primary_unsigned:
+            primary_cfg_kwargs["signature_version"] = botocore.UNSIGNED
         self.client = boto3.client(
             "s3",
             endpoint_url=os.environ["TEUTONIC_R2_ENDPOINT"],
-            aws_access_key_id=os.environ["TEUTONIC_R2_ACCESS_KEY"],
-            aws_secret_access_key=os.environ["TEUTONIC_R2_SECRET_KEY"],
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
             region_name="auto",
             config=BotoConfig(
+                **primary_cfg_kwargs,
                 retries={"max_attempts": 5, "mode": "adaptive"},
                 max_pool_connections=_pool,
                 connect_timeout=30,
@@ -90,6 +102,12 @@ class R2:
         ds_access = os.environ.get("TEUTONIC_DS_ACCESS_KEY")
         ds_secret = os.environ.get("TEUTONIC_DS_SECRET_KEY")
         if ds_endpoint and ds_access and ds_secret:
+            ds_unsigned = (ds_access == "dummy" and ds_secret == "dummy")
+            ds_sig_kwargs = (
+                {"signature_version": botocore.UNSIGNED}
+                if ds_unsigned
+                else {"signature_version": "s3v4"}
+            )
             self.ds_client = boto3.client(
                 "s3",
                 endpoint_url=ds_endpoint,
@@ -97,7 +115,7 @@ class R2:
                 aws_secret_access_key=ds_secret,
                 region_name="decentralized",
                 config=BotoConfig(
-                    signature_version="s3v4",
+                    **ds_sig_kwargs,
                     retries={"max_attempts": 5, "mode": "adaptive"},
                     s3={"addressing_style": "path"},
                     max_pool_connections=_pool,
@@ -261,6 +279,47 @@ def prefetch_shard(r2, shard_key):
     threading.Thread(
         target=_do, daemon=True, name=f"shard-prefetch-{shard_key[:30]}"
     ).start()
+
+
+def _download_range_with_retry(client, bucket, key, start, end,
+                                max_attempts=4, backoff_initial=1.0):
+    """Best-effort ranged GET with retry on transient streaming failures.
+
+    Transient (retried, capped at `max_attempts` total = 1 initial + 3 retries
+    by default): botocore.exceptions.ResponseStreamingError,
+    http.client.IncompleteRead, ConnectionError. Mirrors the Hippius
+    failure pattern from 2026-04-24 00:02 UTC where IncompleteRead at
+    4 MB into a 130 MB chunk aborted a whole sweep.
+
+    Non-transient (re-raised immediately, no retry): everything else
+    (notably botocore.exceptions.ClientError — 4xx/5xx S3 responses are
+    not flake; they are auth/not-found/server-error and should fail fast).
+
+    Returns body bytes.
+    """
+    import http.client as _http_client
+
+    transient_excs = (
+        botocore.exceptions.ResponseStreamingError,
+        _http_client.IncompleteRead,
+        ConnectionError,
+    )
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            obj = client.get_object(
+                Bucket=bucket, Key=key,
+                Range=f"bytes={start}-{end}",
+            )
+            return obj["Body"].read()
+        except transient_excs as e:
+            last_exc = e
+            if attempt + 1 < max_attempts:
+                # Exponential backoff between retries; the test harness
+                # monkeypatches eval_torch.time.sleep to a no-op so it
+                # doesn't slow the suite.
+                time.sleep(backoff_initial * (2 ** attempt))
+    raise last_exc
 
 
 def download_shard(r2, shard_key):
@@ -484,12 +543,23 @@ def load_model(repo, device, label="model", force_download=False, revision=None)
                 revision=revision or None,
                 use_safetensors=True,
             )
+            # Canary forward — catch runtime attn-impl incompatibilities (e.g.
+            # FA2 head_dim>256 on Gemma-4) that LOAD-time success doesn't
+            # reveal. Without this canary, load_model can hand back a model
+            # whose first real forward will explode mid-eval/training.
+            with torch.no_grad():
+                inp = torch.randint(
+                    0, model.config.vocab_size, (1, 8), device=device,
+                )
+                _ = model(inp)
             log.info("using attn_implementation=%s", attn_impl)
             break
         except Exception as e:
             log.warning("attn %s failed (%s), trying next", attn_impl, e)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     else:
-        raise RuntimeError("could not load model with any attention implementation")
+        raise RuntimeError("every attn_implementation failed")
     model.eval()
     elapsed = time.time() - t0
     params = sum(p.numel() for p in model.parameters()) / 1e9

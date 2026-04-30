@@ -327,6 +327,14 @@ def log(rank: int, msg: str) -> None:
 def apply_liger_to_model(cfg, **kwargs) -> str:
     """Dispatch Liger kernel application based on architecture family.
 
+    Translates the activation-fusion kwarg per family: Qwen3 uses SwiGLU
+    (kwarg `swiglu`), Gemma3 uses GeGLU (kwarg `geglu`). Caller passes
+    the Qwen3 idiom (`swiglu=True`); dispatcher remaps when routing to
+    the Gemma3 path. Without this translation, a fallback to the
+    fallback_seed_repo Gemma family would crash on the same kwarg-
+    mismatch shape that Step 14a's Liger fix originally caught
+    (commit d1fd23e).
+
     Returns the family string for caller logging."""
     family = detect_arch_family(cfg)
     if family == "qwen3":
@@ -334,7 +342,10 @@ def apply_liger_to_model(cfg, **kwargs) -> str:
         apply_liger_kernel_to_qwen3(**kwargs)
     elif family == "gemma3":
         from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
-        apply_liger_kernel_to_gemma3_text(**kwargs)
+        gemma_kwargs = {**kwargs}
+        if "swiglu" in gemma_kwargs:
+            gemma_kwargs["geglu"] = gemma_kwargs.pop("swiglu")
+        apply_liger_kernel_to_gemma3_text(**gemma_kwargs)
     else:
         raise RuntimeError(f"no Liger dispatch for arch family {family!r}")
     return family

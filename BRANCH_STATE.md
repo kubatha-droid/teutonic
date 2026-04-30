@@ -1,0 +1,293 @@
+# BRANCH_STATE.md — Teutonic-VIII prep cycle
+
+Institutional knowledge captured at the close of the prep cycle, before
+production launch. This document is the operator's ground truth for
+"what's settled, why, and what's still open" when reviewing the system
+or debugging at 3am.
+
+Generated: 2026-04-30 (close of Step 18).
+
+---
+
+## 1. Branch state
+
+- **HEAD**: `653a793` (Step 17b — train_v1 driver wiring + dry-run subsystem validation)
+- **Branch**: `teutonic-viii-prep`
+- **Commits ahead of `origin/main`**: 22
+
+### Step landing summary
+
+| Step      | Commit     | What landed                                                                |
+|-----------|-----------|-----------------------------------------------------------------------------|
+| imports   | `d706f20` | training infrastructure from main-run-prereqs (cumulative state)            |
+| imports   | `b5494b0` | smoke_test.py + submission_rehearsal.py from backup branch                  |
+| imports   | `c847174` | watcher infrastructure from /root/teutonic-mining/                          |
+| 9 fix     | `4dc753f` | restore 5 in-flight modified files from backup branch (regression repair)  |
+| 14a       | `4426782` | strip leaky config keys + assert empty safetensors metadata                 |
+| 14b       | `9a8b50c` | adapt Qwen3/Teutonic-VIII architecture support                              |
+| 14b       | `d101802` | strip distillation paths from train_v1.py (pure-CE full-FT for VIII)        |
+| 14c       | `34e6ae5` | validator gate-match assertion                                              |
+| 15        | `4831747` | single-config YAML + R2 durability layer + hardware overrides               |
+| 16 prep   | `7dd91cf` | pre-flight cleanup of 3 inherited eval_torch test failures                  |
+| 16a       | `366899f` | training coordinator + FSM (inert)                                          |
+| 16b       | `1989df4` | two-tier eval gate                                                          |
+| 16c       | `298a650` | submit flow with seen-set fail-closed + restart recovery                    |
+| 16d       | `370409d` | watcher infrastructure with subprocess lifecycle                            |
+| 16c fixup | `17e9627` | rewire submit_flow seen-set to Hippius dashboard.json                       |
+| 16e       | `177a411` | swap-decision logic with table-driven rules + anti-FT defense               |
+| operator  | `d32a908` | first-submit operator gate (signal-file confirmation, persisted latch)      |
+| operator  | `1671386` | cooldown trigger mode toggle (auto vs manual) for WSD scheduler             |
+| 16-bridge | `1840122` | multi-candidate stockpile + HOTKEY_READY operator workflow                  |
+| 16f       | `01bfa12` | background R2 uploader with 3-tier priority queue + backpressure            |
+| 17a       | `98d1889` | FSM EVAL_STOCKPILED + driver integration module                             |
+| 17b       | `653a793` | train_v1 driver wiring + dry-run subsystem validation                       |
+
+### Test baseline at HEAD
+
+- **754 tests** passing, 0 failing.
+- **Sanitization**: 16/16 (test_submit_tie_fix 11 + test_submit_whitelist 5).
+- **Coordinator FSM**: 12 states × 24 events = 288 pairs (68 legal + 220 illegal); 321 tests.
+- All prior steps' test suites still green; no regressions introduced by later wiring.
+
+---
+
+## 2. Locked architectural decisions
+
+### Architecture
+- **Model**: Qwen3 8B with `vocab_size = 262144` (Gemma-3-1b-it tokenizer retained for Hippius v2 shard reuse).
+- **Embedding shape**: `model.embed_tokens.weight` is `(262144, 4096)`; `tie_word_embeddings=True` (lm_head shares the matrix).
+- **Cross-entropy memory**: temp buffer ~`B × 32GB` at fp32 over `V=262K`. **Avoid fp32 logit materialization in training** — Liger CE keeps the bf16 path; fp32 upcast at the loss layer would OOM at our batch shape.
+
+### Validator math
+- **bf16 softmax, no fp32 upcast**. Source citations: `eval_torch.py:422` (logits.softmax), `:464`, `:468` (paired-eval reduction).
+- Our offline eval mirrors this byte-for-byte. No interpretation: same dtype, same accumulation order, same kernel.
+- **0.015 LCB buffer** absorbs micro-divergence vs validator's 0.01 threshold. Threshold is the "candidate-ready trigger" surfacing to operator, not autonomous-submit decision.
+
+### Stack
+- **FA2** v2.8.3 (Qwen3 head_dim=128 sweet spot)
+- **Liger** Qwen3 (`apply_liger_kernel_to_qwen3`, liger-kernel ≥ 0.7.0)
+- **torch.compile** default mode (max-autotune intentionally NOT used)
+- **AdamW** unfused (`fused=False`) — **mandatory** for bf16 + tied embeddings; fused kernel applies updates to tied tensors twice with mismatched momentum state, corrupting weights. ~2-4% wall-clock penalty accepted.
+- **SDPA fallback** for sm_103 if Triton incompatibility surfaces
+
+### Schedule
+- **WSD** (warmup-stable-decay): 500M warmup / 2B cooldown / 50B total tokens.
+- **Cooldown mode**: `auto` default (deterministic wrap-up); `manual` available for operator-extended runs (REQUEST_COOLDOWN signal latches start point).
+
+### Batch
+- `micro_batch=2`, `grad_accum=8`, `seq_len=2048`. Effective batch 16, ~262K tokens/step at world_size=8.
+
+### Cadence
+- **Token-indexed, world-size-invariant**.
+- Full checkpoint every **250M tokens** (resume-shaped).
+- Submission checkpoint every **500M tokens** (bf16 weights only; consumed by separate eval-runner).
+
+### Storage
+- **Hippius public** (`s3.hippius.com/teutonic-sn3/`) for shards + `dashboard.json` (incl. seen-set reconstructed from `history[].hotkey ∪ score_window.accepted_by_hotkey`).
+- **HuggingFace** (`taoism99`) for submission payloads.
+- **Our R2** (separate Cloudflare account, our credentials) for checkpoints + submissions archive + logs.
+- **We do NOT read unconst's validator R2** — that was Run-1 infrastructure. The 16c follow-up (`17e9627`) corrected the misconception.
+
+### Repo pattern
+- HF repo basename: `taoism99/Teutonic-VIII-{coldkey_prefix}-{suffix}`.
+- **Coldkey prefixes locked**:
+  - `subnet3` = `5Hg2y5E7`
+  - `subnet3b` = `5FnnkHKa`
+
+### Hotkey strategy
+- **On-demand registration**, not pool-based. TAO economics (~0.5 TAO ≈ $100 per SN3 hotkey) make pool-based wasteful. Operator registers a fresh hotkey only when a candidate is worth submitting.
+- **Signal format**: `wallet:hotkey[:candidate_id]` plain text in `signals/HOTKEY_READY`.
+
+### Submission strategy
+- **Multi-candidate stockpile** (up to 5 alive at any time; LRU eviction beyond).
+- **Re-eval against current king** at every full-checkpoint cadence (deferred from immediate king-change to reuse the existing save+restore boundary).
+- **Operator picks** via `HOTKEY_READY` signal; default = highest-LCB alive; explicit selection via `:candidate_id`.
+- **Targets SN3 rolling-5 emission rotation** — multiple submissions in succession to capture multiple slots.
+
+---
+
+## 3. Submission sanitization invariants
+
+The 16/16 sanitization gate is the inviolable contract for everything written to HuggingFace. Any change here requires explicit re-authorization.
+
+### Gate components
+
+- **`LEAKY_CONFIG_KEYS`**: stripped from `config.json` on staging:
+  - `_name_or_path`
+  - `_commit_hash`
+  - `_attn_implementation_internal`
+  - `transformers_version`
+  - `auto_map`
+  - `_diffusers_version`
+  - `_pipeline_tag`
+
+- **safetensors header metadata**: empty required (asserted, refuse upload otherwise).
+
+- **`MINIMAL_README`**: hard-coded 4-line frontmatter overwrites any READMEs (no leaky training metadata).
+
+- **`normalize_staged_tie_embedding`**: forces `tie_word_embeddings=True`; strips `lm_head.weight` if present (tied → no separate head); refuses on shape mismatch.
+
+- **`assert_upload_safe`**: requires `tie=True`, `embed_tokens.weight` present, `lm_head` shape matches embed if present.
+
+### Test coverage
+
+| File                         | Tests | Coverage                                                      |
+|------------------------------|-------|---------------------------------------------------------------|
+| `test_submit_tie_fix.py`     | 11    | normalize + assert_upload_safe (tie/embed/shape/leaky/safetensors metadata), iris-999 regression |
+| `test_submit_whitelist.py`   | 5     | canonical HF layout, leaky-file rejection, filter_staging, MINIMAL_README write+content |
+| **Total**                    | **16**| Full sanitization vector matrix |
+
+---
+
+## 4. Signal file conventions
+
+All under `${TEUTONIC_RUN_DIR}/signals/`. Operator drops files; driver polls + consumes (DELETE) or refuses (KEEP). REJECT-style files win on tie when both APPROVE and REJECT are present (fail-safe convention).
+
+| Signal file                  | Module          | Purpose                                                           |
+|------------------------------|-----------------|-------------------------------------------------------------------|
+| `PAUSE_BEFORE_FIRST_SUBMIT`  | operator_gates  | Arms the first-submit gate at run start                           |
+| `APPROVE_FIRST_SUBMIT`       | operator_gates  | One-shot; latched in `coordinator.first_submit_gate_passed`       |
+| `REJECT_FIRST_SUBMIT`        | operator_gates  | Routes to `TERMINAL_ERROR`                                        |
+| `APPROVE_SWAP`               | swap_decision   | Force `SWAP` regardless of computed decision                      |
+| `REJECT_SWAP`                | swap_decision   | Force `CONTINUE`; wins over APPROVE on tie                        |
+| `REQUEST_COOLDOWN`           | schedule        | Manual-mode cooldown latch (sticky — removing file does NOT cancel)|
+| `HOTKEY_READY`               | hotkey_ready    | Operator-supplied `wallet:hotkey[:candidate_id]`                  |
+| `REQUEST_STOP`               | driver          | Graceful shutdown signal (driver also installs a SIGTERM handler) |
+
+---
+
+## 5. Operational decisions
+
+| Setting                         | Default        | Source / Rationale                                         |
+|---------------------------------|----------------|------------------------------------------------------------|
+| `swap_policy.mode`              | `manual`       | Operator-decided for upcoming run                          |
+| `schedule.cooldown_mode`        | `auto`         | Deterministic run wrap-up (configs/run_template.yaml)      |
+| LCB threshold                   | `0.015`        | Candidate-ready trigger; operator decides at submission    |
+| Dead-candidate threshold        | `0.010`        | Re-eval below this kills the candidate (R2 deleted)        |
+| Re-eval window count            | `200`          | Per-candidate paired-eval against new king                 |
+| Max active candidates           | `5`            | LRU eviction beyond; matches SN3 rolling-5 emission window |
+| Re-eval timing                  | next full ckpt | Deferred from immediate king-change to reuse save+restore  |
+
+---
+
+## 6. Open TODOs / future improvements
+
+### FA4 watching
+As of April 2026, FA4 is forward-pass-first, GQA-incomplete, requires CUDA 13. Re-evaluate when:
+- (a) backward pass stable on Blackwell
+- (b) GQA supported
+- (c) ≥4 weeks of post-stable-release reports show training stability
+
+Estimated re-evaluation window: late 2026.
+
+### B300 hardware status
+sm_103 toolchain (Triton + Liger + torch.compile) maturity unverified. Bench session in progress at session-time of writing this doc (Step 17.5 — bench bundle when B300 IP arrives).
+
+### Hardware capability cache
+Plan: `/persistent/hardware_capabilities/sm_<XXX>.json` to avoid repeated pre-flight probes.
+
+### FA2 wheel build plan
+- sm_100 + sm_103 fat wheel from B300 bench session (covers both Blackwell GPUs).
+- sm_90 wheel built lazily on H200 first-touch if/when failover needed.
+
+### Validator code drift watch
+`origin/main` moved 9 commits past `ca7e0c3` during prep cycle. **Re-check before launch** to catch any new validator-side changes that affect our gate-match assertion.
+
+### Pre-existing test failures
+10 inherited eval_torch failures resolved in `7dd91cf` pre-flight commit. **No remaining failures** at HEAD.
+
+### `test_parity_reload.py` deletion
+Removed in Step 14b distillation strip (was EMA-coupled). Rebuild against the 3-tuple checkpoint signature if reload-parity testing becomes valuable in future.
+
+### `generation_config.json` sanitization
+Deferred per Step 14a hardening (low risk; standard fields are bounded). **Audit if king's generation_config gains custom fields** in a future cycle.
+
+---
+
+## 7. Run-launch readiness checklist
+
+- [ ] B300 bench results reviewed (or B200-only decision documented)
+- [ ] 2×B200 smoke test passed (training loop runs, all subsystems initialize, submission path exercised end-to-end via mock)
+- [ ] R2 credentials staged in `/etc/teutonic-r2-creds` (or wherever the production driver expects)
+- [ ] HF account (`taoism99`) authenticated via `huggingface-cli login` on production box
+- [ ] Bittensor wallets unlocked (subnet3 hotkey password cached or provided)
+- [ ] Hippius shards verified accessible from production box via UNSIGNED public read
+- [ ] At least 0.5 TAO available in subnet3 coldkey for first submission
+- [ ] Production box configured with `/persistent/teutonic_run/` directory writable
+- [ ] Production launch command documented and validated via `--dry-run`
+
+---
+
+## 8. Run-end procedures
+
+1. **Final checkpoint forced** via `signals/REQUEST_STOP`. Driver observes the signal between training steps and breaks the loop after the next full-checkpoint cadence (at most 250M tokens, ~30 min wall-clock at 8×B200).
+2. **All R2 uploads drained** before shutdown. `R2BackgroundUploader.stop(timeout_s=300)` waits for SUBMISSION-priority items to complete; LOG/FULL_CHECKPOINT items are best-effort.
+3. **Coordinator transitions cleanly to STOPPED** via `SHUTDOWN_REQUESTED` → `STOPPING` → `SHUTDOWN_COMPLETE` → `STOPPED`. Persisted snapshot is cleared on STOPPED so a subsequent launch starts fresh rather than auto-resuming a finished run.
+4. **Final state snapshot preserved on disk**. Heartbeat + MORNING_REVIEW.md remain in `<out_dir>/` as the post-mortem record.
+5. **Submission audit trail archived in R2**. Submitted candidates are kept indefinitely under `candidates/<run_name>/<candidate_id>/`; dead and LRU-evicted candidates were already deleted from R2 mid-run.
+
+---
+
+## Architecture diagram (text)
+
+```
+                    ┌─────────────────┐
+                    │     train_v1    │ (rank 0 only)
+                    │                 │
+                    │   main()  ──────┼──→ driver.startup
+                    │   train()       │      ├─→ Coordinator (FSM)
+                    │     ├─full_ckpt─┼──→   ├─→ CandidatePool
+                    │     ├─heartbeat─┼──→   ├─→ R2BackgroundUploader (thread)
+                    │     └─stop_req──┼──→   └─→ WatcherManager (subprocess × N)
+                    │                 │             ├─→ KingWatcher
+                    │   shutdown ─────┼──→          └─→ RecommitWatcher
+                    └─────────────────┘
+                              │
+                              │ on_dispatch_callback
+                              ▼
+                  ┌──────────────────────┐
+                  │ NEW_KING_DETECTED    │
+                  │ → mark_pending_reval │
+                  └──────────────────────┘
+
+   eval-runner (separate process, future) ──→ driver.handle_eval_cadence
+                                                 ├─→ pool.add(candidate)
+                                                 └─→ EVAL_PASSED | EVAL_STOCKPILED
+
+   operator ──→ signals/HOTKEY_READY ─────────→ driver.handle_submission_pending
+                                                 ├─→ check_first_submit_gate
+                                                 ├─→ consume_hotkey_ready_signal
+                                                 │     ├─→ parse + wallet → ss58
+                                                 │     ├─→ select candidate
+                                                 │     └─→ run_submit_flow
+                                                 │           ├─→ seen-set check
+                                                 │           ├─→ assert_upload_safe (16/16)
+                                                 │           └─→ HF upload + chain commit
+                                                 └─→ pool.mark_submitted
+```
+
+---
+
+## Module inventory
+
+| Module                       | Step       | Lines (approx) | Purpose                                                                 |
+|------------------------------|-----------|----------------|-------------------------------------------------------------------------|
+| `coordinator.py`             | 16a + 17a | ~430           | Pure FSM (12 states, 24 events, 68 legal transitions)                   |
+| `watchers.py`                | 16d       | ~620           | Subprocess lifecycle + on_dispatch_callback hook                        |
+| `eval_gate.py`               | 16b       | ~410           | Tier 1 + Tier 2 paired-eval gate                                        |
+| `submit_flow.py`             | 16c       | ~510           | seen-set + sanitization + chain commit                                  |
+| `swap_decision.py`           | 16e       | ~530           | Swap-vs-continue table; sniper918 detection                             |
+| `operator_gates.py`          | operator  | ~150           | First-submit gate                                                       |
+| `schedule.py`                | operator  | ~190           | WSD with cooldown_mode toggle                                           |
+| `candidate_pool.py`          | bridge    | ~310           | Multi-candidate stockpile + pending_reval lifecycle                     |
+| `reval_orchestrator.py`      | bridge    | ~190           | OOM-safe re-eval at full-checkpoint                                     |
+| `hotkey_ready.py`            | bridge    | ~400           | HOTKEY_READY signal handling + composition                              |
+| `morning_review.py`          | bridge    | ~150           | Operator-facing decision-file generator                                 |
+| `r2_uploader.py`             | 15+bridge | ~200           | Best-effort R2 transport                                                |
+| `r2_background_uploader.py`  | 16f       | ~475           | 3-tier priority queue + backpressure + retry                            |
+| `driver.py`                  | 17a       | ~545           | Integration glue                                                        |
+| `train_v1.py`                | 17b       | ~1350          | Production training entry point (driver-wired)                          |
+
+---
+
+*End of BRANCH_STATE.md.*

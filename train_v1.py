@@ -616,10 +616,9 @@ def train(args, ctx=None):
               f"wd={args.weight_decay}, fused={_fused_optim})")
 
     # ---- Resume ------------------------------------------------------
-    # Returns (step, tokens_consumed, base_seed, ema). Any of the last three
-    # can be None for legacy ckpts; callers fill in fallbacks.
-    (start_step, start_tokens, start_base_seed,
-     start_ema_sd) = load_latest_checkpoint(
+    # Returns (step, tokens_consumed, base_seed). Last two can be None for
+    # legacy ckpts; callers fill in fallbacks.
+    start_step, start_tokens, start_base_seed = load_latest_checkpoint(
         out_dir, model, optimizer, loader, rank, world_size, device,
         base_seed_fallback=args.seed,
     )

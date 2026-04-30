@@ -357,7 +357,7 @@ def build_model(args, rank: int, local_rank: int, device: torch.device):
     if args.use_liger and is_cuda:
         family = apply_liger_to_model(
             cfg,
-            rope=True, rms_norm=True, geglu=True,
+            rope=True, rms_norm=True, swiglu=True,
             cross_entropy=False,
             fused_linear_cross_entropy=True,
         )

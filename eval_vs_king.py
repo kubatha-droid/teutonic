@@ -191,7 +191,16 @@ def main() -> int:
                     help="GPU id; both models co-resident. ~15 GB total VRAM.")
     ap.add_argument("--seed", default="eval_vs_king:local",
                     help="Seed string for deterministic sequence selection.")
+    # Step 15 stub: accept --config so callers can pass a single YAML
+    # without breakage. Wiring (config-driven defaults) lands in Step 16.
+    ap.add_argument("--config", default=None,
+                    help="Path to run-config YAML. Stub-accepted for "
+                         "uniformity; wiring lands in Step 16.")
     args = ap.parse_args()
+    if args.config is not None:
+        print(f"[eval_vs_king] --config supplied ({args.config}); "
+              f"stub-accepted, legacy CLI flags remain in effect.",
+              flush=True)
 
     logging.basicConfig(
         level=logging.INFO,

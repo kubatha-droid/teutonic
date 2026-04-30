@@ -1,0 +1,171 @@
+# Teutonic-VIII run config — single source of truth
+#
+# Override at launch time with --config <path>. Per-key precedence is:
+#   explicit CLI flag (e.g. --peak-lr 5e-5)
+#     > YAML value (this file or override)
+#     > Python DEFAULTS in train_v1.py
+#
+# The TEUTONIC_RUN_DIR variable (used in path templates below) has its own
+# precedence: --teutonic-run-dir CLI flag > $TEUTONIC_RUN_DIR env var
+# > /persistent/teutonic_run (fallback default). A stale env var must not
+# silently capture a run, so an explicit CLI flag always wins.
+
+run:
+  name: teutonic_viii_run_001
+  hf_account: taoism99
+  # Repo basename pattern. The {prefix} placeholder is filled at submit
+  # time with the first 8 chars of the miner coldkey ss58 (validator
+  # gate a36e71d). The {suffix} placeholder is the per-submission tag.
+  hf_repo_pattern: "taoism99/Teutonic-VIII-{prefix}-{suffix}"
+  # Default fallback if --teutonic-run-dir is unset and TEUTONIC_RUN_DIR
+  # env var is unset. CLI > env > this default.
+  teutonic_run_dir_default: /persistent/teutonic_run
+
+king:
+  # repo + revision are filled at launch time by the king-selection script
+  # (walks dashboard king history by NLL ascending; verifies HF resolvable
+  # + trainability probe; selects first that passes).
+  repo: null
+  revision: null
+  # Sanity-check field — populated alongside repo/revision so a config
+  # drift between "what we trained against" and "what we expected" is
+  # observable post-hoc.
+  expected_nll: null
+  # Last-resort seed when none of the dashboard history is trainable.
+  fallback_seed_repo: unconst/Teutonic-VIII
+
+schedule:
+  # WSD (warmup-stable-decay), NOT cosine — keeps every checkpoint usable
+  # for rolling submission; cosine would force every submission to be
+  # a snapshot of a still-decaying LR curve.
+  type: wsd
+  warmup_tokens: 500_000_000
+  cooldown_tokens: 2_000_000_000
+  total_tokens: 50_000_000_000
+
+optimizer:
+  peak_lr: 5.0e-5
+  min_lr: 5.0e-6
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  grad_clip: 1.0
+  # MANDATORY for bf16 + tied embeddings (Qwen3 8B has tied lm_head /
+  # embed_tokens). Fused AdamW applies updates to tied tensors twice
+  # with mismatched momentum state, corrupting weights. ~2-4% wall-clock
+  # penalty accepted; do NOT re-enable without resolving the
+  # tied-embeddings interaction.
+  fused: false
+
+batch:
+  micro_batch: 2
+  grad_accum: 8
+  seq_len: 2048
+  # Global batch ≈ 262K tokens at world_size=8 (mb=2 × ga=8 × seq=2048 × 8 ranks)
+
+attention:
+  # Qwen3 head_dim=128 is the FA2 sweet spot.
+  impl: flash_attention_2
+  use_liger: true
+  use_compile: true
+  compile_mode: default
+
+parallelism:
+  # auto: decide DDP vs FSDP at startup based on memory profile (smoke test).
+  mode: auto
+  gradient_checkpointing: false
+
+checkpointing:
+  full_every_tokens: 250_000_000        # ~30 min @ 145K tok/s — Verda spot insurance
+  submission_every_tokens: 500_000_000  # ~1h
+  keep_full: 2
+  keep_submissions: 5
+  out_dir: ${TEUTONIC_RUN_DIR}/checkpoints
+
+eval:
+  # Two-tier gate
+  windows_quick: 500
+  windows_full: 1500
+  # Tier-1 trigger: when smoothed training loss < current_king_nll + this margin
+  trigger_train_loss_margin: 0.02
+  # Tier-2 submit gate: mu_hat ≥ this (offline, conservative vs validator's 0.014 floor)
+  submit_threshold_mu_hat: 0.02
+  alpha: 0.001
+  delta: 0.01
+
+data:
+  shard_playlist_seed: 42
+  # 10 shards locked at run start, NEVER changed across king swaps.
+  # Pick at run-config-write time using:
+  #   np.random.RandomState(42).choice(1992, 10, replace=False).tolist()
+  held_out_shards: [3, 47, 124, 289, 411, 567, 712, 891, 1342, 1789]
+  # Hippius triple-endpoint failover already implemented in shard_loader.py
+  # (UNSIGNED boto3). Listed here for documentation.
+  hippius_endpoints:
+    - https://s3.hippius.com/teutonic-sn3
+  prefetch_ahead: 2
+  cache_retain: 4
+
+abort_thresholds:
+  # If new_king_nll falls below this AND our_loss > 2.20, the run aborts
+  # with "uncatchable king" rather than wasting compute.
+  king_nll_below: 2.05
+  no_progress_hours: 4
+
+swap:
+  # Auto-swap policy (option α: full restart on swap)
+  enable: true
+  gap_threshold: 0.05            # auto-swap if our_loss - new_king_nll >= this
+  decision_timeout_minutes: 5
+  default_on_timeout: swap        # alt: continue
+  skip_if_within_last_tokens: 1_000_000_000
+  # Swap mechanics: reset training state but preserve the corpus cursor
+  # and the held-out eval shards.
+  reset_tokens_consumed: true
+  preserve_dataloader_cursor: true
+  preserve_held_out: true
+
+submission:
+  upload: true
+  hf_account: taoism99
+  approval_gate_dir: ${TEUTONIC_RUN_DIR}/gates
+
+durability:
+  # Cloudflare R2 — checkpoints, submissions, logs.
+  # Best-effort: log-and-continue on R2 unreachable (Hippius failover precedent).
+  # Authenticated S3 API endpoint is NOT subject to the public r2.dev throttle;
+  # use fastest settings.
+  r2:
+    enabled: true
+    bucket: teutonic
+    endpoint: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+    sync_full_checkpoints: true
+    sync_submissions: true
+    sync_logs: true
+    keep_full_in_r2: 5
+    upload_concurrency: 16
+    multipart_chunksize_mb: 64
+    multipart_threshold_mb: 64
+
+# Per-arch known-good defaults. On first run on a given GPU arch, a runtime
+# sanity check verifies (compile + Liger + FA2) and caches the result at
+# ${TEUTONIC_RUN_DIR}/hardware_capabilities/sm_<XXX>.json. Empty arch entries
+# mean "needs sanity check first" — never preemptively disable.
+hardware_capabilities_cache: ${TEUTONIC_RUN_DIR}/hardware_capabilities
+
+hardware_overrides:
+  sm_100:  # B200 — verified end-to-end
+    use_compile: true
+    use_liger: true
+    impl: flash_attention_2
+  sm_90:   # H200 / H100 — toolchain mature; FA2 wheel may need rebuild for arch
+    use_compile: true
+    use_liger: true
+    impl: flash_attention_2
+  # sm_103 (B300) intentionally absent — runtime sanity check determines stack.
+
+env_vars:
+  # Set at process startup; do not re-export at runtime.
+  TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS: "1"   # mandatory for Liger FLCE + compile
+  HF_HUB_ENABLE_HF_TRANSFER: "1"
+  TOKENIZERS_PARALLELISM: "false"

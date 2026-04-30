@@ -1143,7 +1143,16 @@ def main():
     parser.add_argument("--gpus", default="auto", help="Comma-separated GPU IDs or 'auto' (default: auto)")
     parser.add_argument("--seed", default="test:eval", help="Seed string for deterministic sequence selection")
     parser.add_argument("--shard", default=None, help="Specific shard key (default: first shard from manifest)")
+    # Step 15 stub: accept --config so callers can pass a single YAML
+    # without breakage. Wiring (config-driven defaults) lands in Step 16.
+    parser.add_argument("--config", default=None,
+                        help="Path to run-config YAML. Stub-accepted for "
+                             "uniformity; wiring lands in Step 16.")
     args = parser.parse_args()
+    if args.config is not None:
+        print(f"[eval_torch] --config supplied ({args.config}); "
+              f"stub-accepted, legacy CLI flags remain in effect.",
+              flush=True)
 
     logging.basicConfig(
         level=logging.INFO,

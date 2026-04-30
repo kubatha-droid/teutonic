@@ -873,11 +873,34 @@ def main():
 
     # Run mode
     p.add_argument("--phase", choices=["fresh", "resume"],
-                   required=True,
-                   help="fresh: train from king_dir; resume: from latest ckpt.")
+                   required=False, default=None,
+                   help="fresh: train from king_dir; resume: from latest ckpt. "
+                        "Required unless --dry-run is passed.")
     p.add_argument("--device", choices=["cuda", "cpu"], default="cuda",
                    help="cuda for production/torchrun; cpu for sanity test")
-    p.add_argument("--out-dir", required=True)
+    p.add_argument("--out-dir", required=False, default=None)
+
+    # Step 15: single-config-file refactor.
+    # --config loads a YAML run-config (see configs/run_template.yaml).
+    # CLI flags retain precedence over YAML values, which retain precedence
+    # over Python DEFAULTS. --dry-run loads + resolves the config and exits
+    # without touching the GPU; --teutonic-run-dir overrides the env-var
+    # / YAML default for path templates, with strict precedence
+    # (CLI > env > YAML > /persistent/teutonic_run).
+    p.add_argument("--config", default=None,
+                   help="Path to run-config YAML (e.g. configs/run_template.yaml). "
+                        "When supplied, YAML values become the effective defaults "
+                        "for any flag not explicitly given on the CLI.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Load + resolve config, print plan, exit 0. Does not "
+                        "build the model, touch GPUs, or start training.")
+    p.add_argument("--teutonic-run-dir", default=None,
+                   help="Override the run-state directory used to interpolate "
+                        "${TEUTONIC_RUN_DIR} in YAML paths. Precedence (strict): "
+                        "this CLI flag > $TEUTONIC_RUN_DIR env var > "
+                        "yaml run.teutonic_run_dir_default > /persistent/teutonic_run. "
+                        "An explicit CLI flag always wins so a stale env var "
+                        "cannot silently capture a run.")
 
     # Model / data
     p.add_argument("--king-dir", default=DEFAULTS["king_dir"])
@@ -1015,6 +1038,49 @@ def main():
     p.add_argument("--log-every", type=int, default=DEFAULTS["log_every"])
 
     args = p.parse_args()
+
+    # ---- Step 15: --config + --dry-run handling -----------------------------
+    # Load YAML if --config is supplied. The loader applies env-var expansion
+    # for ${TEUTONIC_RUN_DIR} (CLI > env > YAML default precedence) and any
+    # hardware overrides for the detected GPU arch. We don't auto-merge
+    # YAML values into argparse defaults at this stage — Step 16 driver will
+    # build the per-run command line from the resolved config. Step 15's
+    # job is to make the loader+schema available and unit-tested.
+    resolved_cfg = None
+    if args.config is not None:
+        from config_loader import load_run_config
+        resolved_cfg = load_run_config(
+            args.config,
+            cli_run_dir=args.teutonic_run_dir,
+        )
+        print(f"loaded run config: {args.config}", flush=True)
+        print(f"  resolved TEUTONIC_RUN_DIR: "
+              f"{resolved_cfg['_resolved_teutonic_run_dir']}", flush=True)
+        if resolved_cfg.get("_resolved_arch"):
+            print(f"  detected GPU arch:         "
+                  f"{resolved_cfg['_resolved_arch']}", flush=True)
+
+    if args.dry_run:
+        print("DRY RUN — config resolved successfully; not starting training.",
+              flush=True)
+        if resolved_cfg is not None:
+            # Print the top-level shape so the operator can eyeball the resolved
+            # state without dumping the full structure.
+            for section in ("run", "king", "schedule", "optimizer", "batch",
+                            "attention", "checkpointing", "submission",
+                            "durability"):
+                if section in resolved_cfg:
+                    print(f"  [{section}] keys: "
+                          f"{sorted(resolved_cfg[section].keys()) if isinstance(resolved_cfg[section], dict) else resolved_cfg[section]}",
+                          flush=True)
+        return
+
+    # --phase is only required for non-dry-run launches.
+    if args.phase is None:
+        raise SystemExit("--phase is required (choices: fresh, resume) "
+                         "unless --dry-run is given.")
+    if args.out_dir is None:
+        raise SystemExit("--out-dir is required unless --dry-run is given.")
 
     if "--target-tokens" in sys.argv:
         print("WARNING: --target-tokens is deprecated; use --playlist-tokens. "

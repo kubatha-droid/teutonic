@@ -604,7 +604,12 @@ def train(args, ctx=None):
 
     # ---- Model + optimizer -------------------------------------------
     model = build_model(args, rank, local_rank, device)
-    _fused_optim = (device.type == "cuda")  # ~2-3× faster on CUDA
+    # MANDATORY False for bf16 + tied embeddings (Qwen3 8B has tied
+    # lm_head / embed_tokens). Fused AdamW applies updates to tied
+    # tensors twice with mismatched momentum state, corrupting weights.
+    # See BRANCH_STATE.md S2 / Step 14a decision. The YAML field
+    # optimizer.fused exists for documentation; code enforces False.
+    _fused_optim = False
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.peak_lr,

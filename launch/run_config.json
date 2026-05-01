@@ -1,0 +1,18 @@
+{
+  "run_tag": "5b_wsd_v1_LIVE",
+  "king_repo": "tech-dev-ai/Teutonic-VIII-5Gpfw1XL-cru10",
+  "king_revision": "45642a821107b430ba0b65567175b04ba8acd616",
+  "total_tokens": 5000000000,
+  "warmup_tokens": 500000000,
+  "cooldown_tokens": 2500000000,
+  "stop_at_tokens": 5000000000,
+  "full_ckpt_every_tokens": 250000000,
+  "submission_ckpt_every_tokens": 500000000,
+  "micro_batch": 6,
+  "grad_accum": 3,
+  "peak_lr": 2e-5,
+  "phase": "fresh",
+  "out_dir": "/persistent/teutonic_run/finetune_run_5b_wsd",
+  "log_file": "/persistent/teutonic_run/logs/finetune_5b_wsd_v1.log",
+  "_note": "documents the LIVE run launched 12:52:11 UTC; this file is the template format for FUTURE launches via launch_run.sh"
+}

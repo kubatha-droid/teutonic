@@ -1,0 +1,32 @@
+# Apply at next box reprovision / pre-launch, NOT during live training.
+# Adds in-process assertion: train_v1 verifies its CLI args match
+# /persistent/teutonic_run/launch/run_config.json before any GPU work.
+# A phantom dispatch with stale CLI args would fail this check.
+#
+# Apply with: cd /root/teutonic && patch -p1 < /persistent/teutonic_run/launch/train_v1_guard.patch
+#
+# Pseudocode of the change (final unified diff produced when applied):
+#
+# def _assert_config_matches(args):
+#     """At startup, verify CLI args match the launcher's run_config.json.
+#     Defends against phantom dispatches that bypass launch_run.sh."""
+#     cfg_path = "/persistent/teutonic_run/launch/run_config.json"
+#     if not os.path.exists(cfg_path):
+#         logger.warning("no launch config; skipping match check")
+#         return
+#     with open(cfg_path) as f:
+#         cfg = json.load(f)
+#     mismatches = []
+#     for k_cli, k_cfg in [
+#         ("total_tokens", "total_tokens"),
+#         ("warmup_tokens", "warmup_tokens"),
+#         ("cooldown_tokens", "cooldown_tokens"),
+#         ("peak_lr", "peak_lr"),
+#         ("king_repo", "king_repo"),
+#     ]:
+#         if getattr(args, k_cli) != cfg[k_cfg]:
+#             mismatches.append(f"{k_cli}: cli={getattr(args, k_cli)} cfg={cfg[k_cfg]}")
+#     if mismatches:
+#         raise SystemExit("CONFIG MISMATCH:\n" + "\n".join(mismatches))
+#
+# Call site: top of train() in train_v1.py, before any model load.

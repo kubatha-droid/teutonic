@@ -31,18 +31,3 @@ in launcher.log. No phantom training.
 ## Current live run
 Launched directly (pre-guard) at 12:52:11 UTC 2026-05-01. Config retroactively
 documented in run_config.json. Future runs use the guard.
-
-## File locations
-- **Canonical (git-tracked):** `/root/teutonic/launch/`
-- **Runtime (operator workflow):** `/persistent/teutonic_run/launch/`
-
-The runtime location is where the operator/relay drops `GO`, where
-`launcher.log` is written, and where `run_config.json` is edited per-run.
-The canonical location is the source of truth for the wrapper code.
-
-On a fresh box, copy from canonical to runtime:
-
-```
-cp -a /root/teutonic/launch/* /persistent/teutonic_run/launch/
-chmod 755 /persistent/teutonic_run/launch/*.sh
-```

@@ -94,3 +94,17 @@ save_file(clean, "/dev/shm/extracted/step_<N>.safetensors")
 - If neither LCB > 0.0001: skip submission, continue training
 - If both LCB > 0.0001: submit the higher one (averaging usually wins
   past 4-ckpt window; raw can win at 2-ckpt window where averaging is noise)
+
+## Current king (UPDATED 2026-05-01_18:18_UTC)
+
+After our t01 submission crowned UID 40 (reign 41, 2026-05-01T18:09:20 UTC):
+  king_repo:     taoism99/Teutonic-VIII-5FnnkHKa-t01
+  king_revision: 8d677e0a63071c5b46becb1b01154344ea39ff81
+
+ALL future bake-off relays use this --king-repo / --king-revision.
+Strategy: keep submitting candidates that beat our own previous submissions.
+Each new crowning pushes prior submissions down the rotation, but we
+hold multiple slots simultaneously (rolling-5 emissions). At maximum,
+5 of 5 slots = 100% emissions.
+
+Update this section when a different miner dethrones us.

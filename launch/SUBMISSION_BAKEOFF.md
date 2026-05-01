@@ -80,7 +80,30 @@ save_file(clean, "/dev/shm/extracted/step_<N>.safetensors")
        | tee /persistent/teutonic_run/logs/eval_step_<N>_avg.log
 
   8. Compare LCB. Submit whichever is higher (or skip if both <0.0001).
-  9. Cleanup: rm /dev/shm/avg_step_<N>.safetensors and any pulled state.pt.
+  9. Preserve avg ckpt to /persistent + R2 (BEFORE cleanup):
+     PERSIST_DIR=/persistent/teutonic_run/finetune_run_5b_wsd/bake_offs
+     mkdir -p "$PERSIST_DIR"
+     PERSIST_AVG=$PERSIST_DIR/avg_step_<N>_<window>.safetensors
+     cp /dev/shm/avg_step_<N>.safetensors "$PERSIST_AVG"
+     sha256sum "$PERSIST_AVG" | tee -a /persistent/teutonic_run/bake_offs_log.txt
+
+     cd /persistent/teutonic_run && source .r2_env
+     /root/teutonic/.venv/bin/python3 <<PYEOF
+     import boto3, os, datetime
+     from boto3.s3.transfer import TransferConfig
+     s3 = boto3.client('s3',
+         endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+         aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
+         aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
+     cfg = TransferConfig(multipart_threshold=64<<20, multipart_chunksize=64<<20, max_concurrency=16)
+     ts = datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+     key = f'submissions/candidate_step_<N>_<window>_{ts}.safetensors'
+     s3.upload_file('$PERSIST_AVG', os.environ['R2_BUCKET'], key, Config=cfg)
+     print(f'uploaded {key}')
+     PYEOF
+ 10. Cleanup (KEEP /persistent + R2, only delete /dev/shm working copy):
+     rm -f /dev/shm/avg_step_<N>.safetensors    # keep anchors in /dev/shm/extracted/
+     # DO NOT delete /persistent/.../bake_offs/*.safetensors -- needed for multi-shard re-eval
 
 ## Cost per bake-off
 - Avg compute: ~2 min (8B params, fp32 accum, cpu)
@@ -108,3 +131,25 @@ hold multiple slots simultaneously (rolling-5 emissions). At maximum,
 5 of 5 slots = 100% emissions.
 
 Update this section when a different miner dethrones us.
+
+## Bake-off avg ckpt preservation (UPDATED 2026-05-01 post-t02-failure)
+
+After EVERY bake-off, the averaged candidate MUST be preserved to durable
+storage before resume cleanup, in case:
+1. Multi-shard re-eval is needed (vary seed to estimate shard noise)
+2. Disk crash clears /dev/shm
+3. Future inspection of submitted candidate weights
+
+Pattern:
+  /persistent/teutonic_run/finetune_run_5b_wsd/bake_offs/avg_step_<N>_t<XX>.safetensors
+  R2: submissions/candidate_step_<N>_t<XX>_<TS>.safetensors
+
+Anchor pre-extractions stay in /dev/shm (fast access for next bake-off).
+
+SHA256 hashes are logged to /persistent/teutonic_run/bake_offs_log.txt for
+verification across recreation cycles. The chain-published challenger SHA
+(in metadata.json) must match this hash byte-for-byte.
+
+Backfilled 2026-05-01:
+  avg_step_5087_t01.safetensors  308df446...547d9193f0 (chain reign 41 king)
+  avg_step_6782_t02.safetensors  f784f376...ef62bbb73 (failed on chain — shard variance)

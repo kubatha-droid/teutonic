@@ -30,7 +30,7 @@ if [ "$GPU_USED" -gt 1000 ]; then
 fi
 
 # 4. Signals dir clean (no REQUEST_STOP residue)
-if [ -d /persistent/teutonic_run/signals ] && [ -n "$(ls /persistent/teutonic_run/signals/ 2>/dev/null)" ]; then
+if ls /persistent/teutonic_run/signals/REQUEST_* /persistent/teutonic_run/*/signals/REQUEST_* 2>/dev/null | grep -q .; then
     echo "[preflight] FAIL: signals dir not empty"
     ls -la /persistent/teutonic_run/signals/
     exit 1

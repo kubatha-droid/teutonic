@@ -42,7 +42,8 @@ DASHBOARD_URL = os.environ.get(
     "TEUTONIC_DASHBOARD_URL",
     "https://s3.hippius.com/teutonic-sn3/dashboard.json",
 )
-SEED_REPO_DEFAULT = "unconst/Teutonic-VIII"
+SEED_REPO_DEFAULT = "unconst/Teutonic-XXIV"
+REPO_PREFIX_DEFAULT = os.environ.get("TEUTONIC_REPO_PREFIX", "Teutonic-XXIV")
 
 
 # Strict whitelist of filenames permitted for HF upload. Anything not on
@@ -195,33 +196,66 @@ def normalize_staged_tie_embedding(stage: Path) -> dict:
     model_files = sorted(stage.glob("*.safetensors"))
     if not model_files:
         raise AssertionError(f"no *.safetensors in staging dir {stage}")
-    if len(model_files) > 1:
-        raise AssertionError(
-            f"normalize expects single-file challenger, got {len(model_files)}"
-        )
-    dst = model_files[0]
-    sd = _load(str(dst), device="cpu")
-    if "model.embed_tokens.weight" not in sd:
+    # Multi-shard accepted (Quasar XXIV is 52GB, must shard). iris-999 shipped
+    # 6 shards and was accepted by validator.
+    log.info("staged %d safetensors shard(s)", len(model_files))
+
+    # Locate which shard contains embed_tokens / lm_head (may be different shards).
+    from safetensors import safe_open as _safe_open
+    embed_shard = None
+    lm_head_shard = None
+    embed_shape = None
+    lm_head_shape = None
+    for sf in model_files:
+        with _safe_open(str(sf), framework="pt") as f:
+            for k in f.keys():
+                if k == "model.embed_tokens.weight":
+                    embed_shard = sf
+                    embed_shape = tuple(f.get_slice(k).get_shape())
+                elif k == "lm_head.weight":
+                    lm_head_shard = sf
+                    lm_head_shape = tuple(f.get_slice(k).get_shape())
+
+    if embed_shape is None:
         raise AssertionError(
             "model.embed_tokens.weight missing from challenger — "
             "re-tie on download would fail"
         )
+
     dropped: list[str] = []
-    if "lm_head.weight" in sd:
-        lm_shape = tuple(sd["lm_head.weight"].shape)
-        emb_shape = tuple(sd["model.embed_tokens.weight"].shape)
-        if lm_shape != emb_shape:
+    new_size = sum(sf.stat().st_size for sf in model_files)
+    if lm_head_shape is not None:
+        if lm_head_shape != embed_shape:
             raise AssertionError(
-                f"lm_head.weight {lm_shape} vs embed_tokens.weight {emb_shape} "
+                f"lm_head.weight {lm_head_shape} vs embed_tokens.weight {embed_shape} "
                 f"shapes differ — tied layout would re-tie to wrong weights"
             )
+        # Strip lm_head.weight from whichever shard contains it. Also patch the index.
+        sd = _load(str(lm_head_shard), device="cpu")
         del sd["lm_head.weight"]
-        dropped.append("lm_head.weight")
-        tmp = dst.with_suffix(".safetensors.tmp")
+        tmp = lm_head_shard.with_suffix(".safetensors.tmp")
         _save(sd, str(tmp))
-        os.replace(tmp, dst)
+        os.replace(tmp, lm_head_shard)
+        dropped.append(f"lm_head.weight (from {lm_head_shard.name})")
 
-    new_size = dst.stat().st_size
+        # Update the index file if present
+        index_path = stage / "model.safetensors.index.json"
+        if index_path.exists():
+            with open(index_path) as f:
+                idx = json.load(f)
+            wm = idx.get("weight_map", {})
+            if "lm_head.weight" in wm:
+                del wm["lm_head.weight"]
+                idx["weight_map"] = wm
+                if "metadata" in idx:
+                    idx["metadata"]["total_size"] = sum(
+                        sf.stat().st_size for sf in stage.glob("*.safetensors")
+                    )
+                with open(index_path, "w") as f:
+                    json.dump(idx, f, indent=2)
+
+        new_size = sum(sf.stat().st_size for sf in stage.glob("*.safetensors"))
+
     if source_tie:
         log.info("tied embeddings: staged config already tie=True; "
                  "dropped=%s, new size=%s", dropped, human_gb(new_size))
@@ -235,8 +269,12 @@ def normalize_staged_tie_embedding(stage: Path) -> dict:
 
 def assert_upload_safe(stage: Path) -> None:
     """Hard-refuse upload unless the staged repo is internally consistent
-    with a tied-embedding layout. Called immediately before the upload — any
-    AssertionError here aborts submission.
+    with EITHER:
+      (A) tie=True + lm_head.weight ABSENT  (re-tied on validator load), or
+      (B) tie=False + lm_head.weight PRESENT, shape matches embed_tokens.
+
+    Both layouts are valid; the materializer chooses based on whether the
+    king's stored lm_head equals embed_tokens bit-for-bit.
     """
     from safetensors import safe_open
 
@@ -245,11 +283,10 @@ def assert_upload_safe(stage: Path) -> None:
         raise AssertionError(f"staged config.json missing: {cfg_path}")
     with open(cfg_path) as f:
         cfg = json.load(f)
-    if cfg.get("tie_word_embeddings") is not True:
+    cfg_tie = cfg.get("tie_word_embeddings")
+    if cfg_tie not in (True, False):
         raise AssertionError(
-            f"staged config tie_word_embeddings="
-            f"{cfg.get('tie_word_embeddings')!r} — must be True. "
-            f"Refusing upload (validator would see random lm_head)."
+            f"staged config tie_word_embeddings={cfg_tie!r} — must be bool"
         )
 
     model_files = sorted(stage.glob("*.safetensors"))
@@ -273,16 +310,30 @@ def assert_upload_safe(stage: Path) -> None:
     if embed_shape is None:
         raise AssertionError(
             "model.embed_tokens.weight absent from state_dict — "
-            "re-tie on download would fail. Refusing upload."
+            "validator load would fail."
         )
-    if lm_head_shape is not None and lm_head_shape != embed_shape:
+
+    # Verified 2026-05-03: HF loader does NOT actually tie lm_head and embed
+    # at Parameter level even with config.tie_word_embeddings=True (different
+    # ids, different data_ptrs, bit-different values). The "tie" flag is a
+    # config-string-equality requirement enforced by the validator, NOT a
+    # load-time behavior. Therefore: lm_head must always be PRESENT (else
+    # validator gets random init → catastrophic NLL). The cfg.tie value just
+    # needs to MATCH the king's cfg.tie (validator's config_rejected check).
+    if lm_head_shape is None:
+        raise AssertionError(
+            "lm_head.weight absent from state_dict — validator load would "
+            "leave it randomly-initialized (~12-15 nat NLL). HF's tie_weights "
+            "behavior does NOT actually tie at param level despite config flag."
+        )
+    if lm_head_shape != embed_shape:
         raise AssertionError(
             f"lm_head.weight {lm_head_shape} vs embed_tokens.weight "
             f"{embed_shape} shape mismatch — refusing upload."
         )
-    log.info("upload safety: tie=True, embed_tokens %s, lm_head %s — PASS",
-             embed_shape,
-             "matches" if lm_head_shape else "stripped (re-tie on download)")
+    log.info("upload safety: tie=%s (king's flag preserved), lm_head present "
+             "%s, embed_tokens %s — PASS",
+             cfg_tie, lm_head_shape, embed_shape)
 
 
 def derive_coldkey_prefix(wallet_name: str, prefix_len: int = 8) -> str:
@@ -300,16 +351,19 @@ def derive_coldkey_prefix(wallet_name: str, prefix_len: int = 8) -> str:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Submit a trained Teutonic-VIII checkpoint")
+    p = argparse.ArgumentParser(description="Submit a trained Teutonic checkpoint to SN3")
     p.add_argument("--submission-path", required=True,
-                   help="Path to trained .safetensors file")
+                   help="Path to trained safetensors directory or single file")
     p.add_argument("--hotkey", required=True,
                    help="Hotkey name (e.g. 'subnet3@1' — matches dir in "
                         "~/.bittensor/wallets/<coldkey>/hotkeys/)")
     p.add_argument("--hf-user", required=True,
                    help="HuggingFace username (repo owner)")
     p.add_argument("--suffix", required=True,
-                   help="Repo suffix; final repo = <hf-user>/Teutonic-VIII-<coldkey-prefix>-<suffix>")
+                   help="Repo suffix; final repo = <hf-user>/<repo-prefix>-<coldkey-prefix>-<suffix>")
+    p.add_argument("--repo-prefix", default=REPO_PREFIX_DEFAULT,
+                   help=f"Repo name prefix (default: {REPO_PREFIX_DEFAULT}); "
+                        f"override for non-XXIV reigns")
     p.add_argument("--seed-repo", default=None,
                    help="Override king repo. Default: auto-detected from "
                         "dashboard (current chain king). Fallback: "
@@ -383,16 +437,17 @@ def main() -> int:
 
     # Repo name embeds the coldkey prefix in the basename to satisfy the
     # validator's coldkey-required gate (a36e71d, 2026-04-28). Pattern:
-    #   {hf_user}/Teutonic-VIII-{coldkey_prefix}-{suffix}
-    # which both matches REPO_PATTERN and contains the prefix substring
-    # (case-insensitive) for the anti-impersonation check.
-    challenger_repo = f"{args.hf_user}/Teutonic-VIII-{args.coldkey_prefix}-{args.suffix}"
+    #   {hf_user}/{repo_prefix}-{coldkey_prefix}-{suffix}
+    # repo_prefix defaults to Teutonic-XXIV (current king); set --repo-prefix
+    # or TEUTONIC_REPO_PREFIX env var to override (e.g. Teutonic-VIII).
+    repo_prefix = getattr(args, "repo_prefix", None) or REPO_PREFIX_DEFAULT
+    challenger_repo = f"{args.hf_user}/{repo_prefix}-{args.coldkey_prefix}-{args.suffix}"
     import re as _re
-    _REPO_PATTERN = _re.compile(r"^[^/]+/Teutonic-VIII-.+$")
+    _REPO_PATTERN = _re.compile(rf"^[^/]+/{_re.escape(repo_prefix)}-.+$")
     if not _REPO_PATTERN.match(challenger_repo):
         raise RuntimeError(
             f"repo name {challenger_repo!r} doesn't match REPO_PATTERN "
-            f"^[^/]+/Teutonic-VIII-.+$"
+            f"^[^/]+/{repo_prefix}-.+$"
         )
     if args.coldkey_prefix.lower() not in challenger_repo.lower():
         raise RuntimeError(
@@ -493,13 +548,26 @@ def main() -> int:
     stage = Path(args.stage_dir)
     if stage.exists():
         shutil.rmtree(stage)
-    shutil.copytree(king_dir, stage)
-    # Remove ALL king safetensors (single or sharded) then drop in ours.
-    for f in sorted(stage.glob("*.safetensors")):
-        f.unlink()
-    dst = stage / "model.safetensors"
-    log.info("copying trained weights %s -> %s", sub_path, dst)
-    shutil.copyfile(sub_path, dst)
+
+    if sub_path.is_dir():
+        # Multi-shard materialized dir from materialize_submit_ready.py:
+        # copytree the whole directory directly. Trust its layout (config,
+        # tokenizer, all safetensor shards, index.json) — the materializer
+        # is responsible for getting tie_word_embeddings + lm_head right
+        # for the king it stacked on.
+        log.info("copying materialized dir %s -> %s (multi-shard mode)",
+                 sub_path, stage)
+        shutil.copytree(sub_path, stage)
+    else:
+        # Legacy: single .safetensors file. Copy king's aux files, then drop
+        # the single submission file in.
+        shutil.copytree(king_dir, stage)
+        for f in sorted(stage.glob("*.safetensors")):
+            f.unlink()
+        dst = stage / "model.safetensors"
+        log.info("copying trained weights %s -> %s (single-file mode)",
+                 sub_path, dst)
+        shutil.copyfile(sub_path, dst)
 
     # Sanity: confirm all expected aux files survive in stage.
     for required in ("config.json",):
@@ -507,11 +575,28 @@ def main() -> int:
             log.error(f"staging is missing required file: {required}")
             return 1
 
-    # Unconditionally normalize to tied layout: staged config tie=True,
-    # lm_head.weight stripped from challenger if still present. Source king's
-    # config is not trusted (iris-999 ships tie=false and would poison the
-    # submission if passed through).
-    normalize_staged_tie_embedding(stage)
+    # tie_word_embeddings normalization: ONLY apply for legacy single-file
+    # submissions. Multi-shard materialized dirs already encode the correct
+    # tie state for the king they stacked on (the materializer detects
+    # untied lm_head bit-by-bit and sets cfg.tie=False accordingly —
+    # see feedback_xxiv_lm_head_untied.md, 2026-05-03).
+    if sub_path.is_dir():
+        log.info("multi-shard input: skipping normalize_staged_tie_embedding "
+                 "(materializer is authoritative)")
+        # Belt-and-suspenders leak-strip in case king's config.json had
+        # any of the HF auto-injected keys.
+        cfg_path = stage / "config.json"
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+        dropped = [k for k in LEAKY_CONFIG_KEYS if k in cfg]
+        if dropped:
+            for k in dropped:
+                del cfg[k]
+            with open(cfg_path, "w") as f:
+                json.dump(cfg, f, indent=2)
+            log.info("multi-shard: stripped leaky config keys: %s", dropped)
+    else:
+        normalize_staged_tie_embedding(stage)
 
     challenger_hash = sha256_safetensors_dir(stage)
     log.info("challenger SHA256: %s", challenger_hash)
@@ -566,11 +651,13 @@ def main() -> int:
     # penalties, etc.) that could hint at our use case.
     log.info("uploading staging -> %s (this takes minutes for ~7.8 GB)", challenger_repo)
     t0 = time.time()
+    # Commit message intentionally opaque: don't leak hotkey alias, internal
+    # snapshot dir name (which often hints at training milestone like
+    # "_t60m"), or any recipe-revealing text into the HF git log.
     api.upload_folder(
         folder_path=str(stage),
         repo_id=challenger_repo,
-        commit_message=(f"Trained submission from {args.hotkey} "
-                        f"(file={sub_path.name}, sha={challenger_hash[:16]})"),
+        commit_message=f"upload {challenger_hash[:8]}",
         # Strict whitelist — matches the filter_staging_for_upload patterns.
         # Server-side glob filter is a belt-and-suspenders layer against any
         # file added to staging between our local filter call and the upload.
